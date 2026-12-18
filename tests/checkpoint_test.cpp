@@ -1,0 +1,267 @@
+// Weight formats and checkpoint binding.
+//
+//   mistral5_checkpoint_test quant               E4M3, E2M1, E8M0 and MXFP8
+//                                                requantization, no model
+//   mistral5_checkpoint_test checkpoint [MODEL]  binds every trunk and MTP
+//                                                tensor; requantizes the
+//                                                linears of
+//                                                tests/fixtures/mxfp8_golden.json
+//                                                (tools/reference/mxfp8_golden.py)
+
+#include "checkpoint.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <gufo/ext/json.hpp>
+#include <gufo/ext/sha256.hpp>
+#include <iostream>
+#include <limits>
+#include <random>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "config.hpp"
+#include "quant.hpp"
+#include "weights.hpp"
+
+namespace m5 = gufo::models::mistral5;
+namespace json = gufo::json;
+
+namespace {
+
+void Check(bool condition, const std::string& message) {
+  if (!condition)
+    throw std::runtime_error(message);
+}
+
+// The nearest E4M3FN value to `value` after clamping, ties to the even code.
+std::uint8_t NearestE4m3(float value) {
+  const double target = std::clamp(static_cast<double>(value), -448.0, 448.0);
+  std::uint8_t best = 0;
+  double best_distance = std::numeric_limits<double>::infinity();
+  for (int code = 0; code < 256; ++code) {
+    if ((code & 0x7F) == 0x7F)
+      continue;  // NaN
+    const double candidate = m5::FromE4m3(static_cast<std::uint8_t>(code));
+    if (std::signbit(candidate) != std::signbit(target) && candidate == 0.0)
+      continue;  // keep the sign of zero
+    const double distance = std::fabs(candidate - target);
+    if (distance < best_distance ||
+        (distance == best_distance && (code & 1) == 0 && (best & 1) != 0)) {
+      best = static_cast<std::uint8_t>(code);
+      best_distance = distance;
+    }
+  }
+  return best;
+}
+
+int TestQuant() {
+  std::vector<float> values = {
+      0.0F,       -0.0F,       448.0F,         -448.0F,        449.0F,
+      1e30F,      -1e30F,      464.0F,         480.0F,         0.015625F,
+      0.0078125F, 0.00390625F, 1.0F / 1024.0F, 3.0F / 1024.0F, 1e-30F,
+      1.0625F,    1.1875F,     17.0F,          19.0F,          -0.001F};
+  // Every midpoint between neighbouring codes, and just beside it.
+  for (int code = 0; code < 0x7E; ++code) {
+    const float low = m5::FromE4m3(static_cast<std::uint8_t>(code));
+    const float high = m5::FromE4m3(static_cast<std::uint8_t>(code + 1));
+    const float middle = (low + high) / 2.0F;
+    for (const float v : {middle, std::nextafter(middle, 0.0F),
+                          std::nextafter(middle, 1000.0F), low, high}) {
+      values.push_back(v);
+      values.push_back(-v);
+    }
+  }
+  std::mt19937 random(5);
+  std::uniform_real_distribution<float> exponent(-12.0F, 9.5F);
+  for (int i = 0; i < 200000; ++i) {
+    const float v = std::exp2(exponent(random));
+    values.push_back((i & 1) != 0 ? -v : v);
+  }
+  for (const float v : values) {
+    const std::uint8_t got = m5::ToE4m3(v);
+    const std::uint8_t want = NearestE4m3(v);
+    Check(got == want, "ToE4m3(" + std::to_string(v) +
+                           ") = " + std::to_string(got) + ", want " +
+                           std::to_string(want));
+  }
+  Check(m5::ToE4m3(std::nanf("")) == 0x7F, "NaN code");
+  for (int code = 0; code < 256; ++code) {
+    if ((code & 0x7F) == 0x7F)
+      continue;
+    Check(m5::ToE4m3(m5::FromE4m3(static_cast<std::uint8_t>(code))) == code,
+          "E4M3 round trip of " + std::to_string(code));
+  }
+  Check(m5::FromE4m3(0x7E) == 448.0F && m5::FromE4m3(0x01) == 1.0F / 512.0F,
+        "E4M3 extremes");
+  const float e2m1[16] = {0,     0.5F,  1,  1.5F,  2,  3,  4,  6,
+                          -0.0F, -0.5F, -1, -1.5F, -2, -3, -4, -6};
+  for (int n = 0; n < 16; ++n)
+    Check(m5::FromE2m1(static_cast<std::uint8_t>(n)) == e2m1[n],
+          "E2M1 " + std::to_string(n));
+  Check(m5::FromE8m0(127) == 1.0F && m5::FromE8m0(120) == 1.0F / 128.0F,
+        "E8M0");
+
+  // Two rows of 64 with scales 2^-3 and 2^4; then a bad scale.
+  std::vector<std::uint16_t> weights(128);
+  for (std::size_t i = 0; i < weights.size(); ++i) {
+    const float v = (static_cast<float>(i) - 50.0F) * 0.37F;
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &v, 4);
+    weights[i] = static_cast<std::uint16_t>(bits >> 16);
+  }
+  std::vector<float> scales = {0.125F, 0.125F, 16.0F, 16.0F};
+  std::vector<std::uint8_t> codes(128);
+  std::vector<std::uint8_t> exponents(4);
+  std::string error;
+  Check(m5::QuantizeMxfp8Rows(weights.data(), scales.data(), 2, 64, 32,
+                              codes.data(), exponents.data(), &error),
+        "MXFP8: " + error);
+  for (std::size_t i = 0; i < codes.size(); ++i) {
+    const float scale = scales[i / 32];
+    Check(codes[i] == m5::ToE4m3(m5::FromBf16(weights[i]) / scale),
+          "MXFP8 code " + std::to_string(i));
+  }
+  Check(exponents[0] == 124 && exponents[2] == 131, "MXFP8 exponents");
+  scales[3] = 3.0F;
+  Check(!m5::QuantizeMxfp8Rows(weights.data(), scales.data(), 2, 64, 32,
+                               codes.data(), exponents.data(), &error),
+        "a scale that is no power of two");
+  std::cout << "mistral5 quant: " << values.size() << " E4M3 values ok\n";
+  return 0;
+}
+
+json::Value LoadFixture() {
+  std::filesystem::path path = GUFO_MISTRAL5_MXFP8_GOLDEN;
+  if (!std::filesystem::exists(path)) {
+    if (const char* directory = std::getenv("GUFO_FIXTURE_DIR"))
+      path = std::filesystem::path(directory) / path.filename();
+  }
+  std::ifstream input(path, std::ios::binary);
+  Check(static_cast<bool>(input), "cannot open " + path.string());
+  std::ostringstream buffer;
+  buffer << input.rdbuf();
+  return json::parse(buffer.str());
+}
+
+std::string Hex(const std::vector<std::uint8_t>& bytes) {
+  gufo::crypto::Sha256Hasher hasher;
+  hasher.Update(bytes);
+  return hasher.FinishHex();
+}
+
+int TestCheckpoint(const std::string& model) {
+  std::string error;
+  const auto config = m5::LoadConfig(model, &error);
+  Check(config.has_value(), "params.json: " + error);
+  const auto opened = std::chrono::steady_clock::now();
+  const auto source = m5::OpenConsolidatedCheckpoint(model, &error);
+  Check(source != nullptr, "checkpoint: " + error);
+  const auto weights = m5::BindCheckpoint(*source, *config, &error);
+  Check(weights.has_value(), "bind: " + error);
+  const double seconds =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - opened)
+          .count();
+
+  std::size_t gdp = 0, attention = 0, moe = 0, dense = 0, experts = 0;
+  for (const auto& block : weights->blocks) {
+    gdp += block.gdp.has_value();
+    attention += block.attention.has_value();
+    moe += block.moe.has_value();
+    dense += block.dense.has_value();
+    if (block.moe)
+      experts += block.moe->experts.size();
+  }
+  Check(weights->blocks.size() == 40 && gdp == 32 && attention == 8 &&
+            moe == 28 && dense == 4 && experts == 28 * 512,
+        "block counts");
+  Check(weights->mtp.has_value() && weights->mtp->moe.experts.size() == 512,
+        "MTP module");
+
+  // Every block scale in the checkpoint is a positive power of two.
+  std::size_t scale_tensors = 0;
+  for (const m5::TensorRef* tensor : source->Tensors()) {
+    if (!tensor->name.ends_with(".qscale_weight"))
+      continue;
+    Check(tensor->dtype == m5::StoredType::kF32, tensor->name + " not F32");
+    for (std::size_t i = 0; i < tensor->bytes; i += 4) {
+      std::uint32_t bits = 0;
+      std::memcpy(&bits, tensor->data + i, 4);
+      const std::uint32_t biased = (bits >> 23) & 0xFF;
+      Check((bits & 0x807FFFFFU) == 0 && biased != 0 && biased != 0xFF,
+            tensor->name + " has a scale that is no power of two");
+    }
+    ++scale_tensors;
+  }
+
+  const json::Value fixture = LoadFixture();
+  std::size_t checked = 0;
+  for (const auto& entry : fixture.find("tensors")->items()) {
+    const std::string name = entry.member_str("name");
+    const m5::TensorRef* weight = source->Find(name + ".weight");
+    const m5::TensorRef* scale = source->Find(name + ".qscale_weight");
+    Check(weight != nullptr && scale != nullptr, "missing " + name);
+    const std::size_t rows = entry.member_size("rows");
+    const std::size_t cols = entry.member_size("cols");
+    std::vector<std::uint8_t> codes(rows * cols);
+    std::vector<std::uint8_t> exponents(rows * cols / 32);
+    Check(m5::QuantizeMxfp8Rows(weight->data, scale->data, rows, cols, 32,
+                                codes.data(), exponents.data(), &error),
+          name + ": " + error);
+    Check(Hex(codes) == entry.member_str("codes_sha256"),
+          name + ": E4M3 codes differ from torch's");
+    Check(Hex(exponents) == entry.member_str("exponents_sha256"),
+          name + ": scale exponents differ");
+    ++checked;
+  }
+  source->ReleasePages();
+
+  // The disk cache identity: stable, and it changes with the files' contents
+  // it covers.
+  const std::string fingerprint = m5::CheckpointFingerprint(model, &error);
+  Check(fingerprint.size() == 64, "fingerprint: " + error);
+  Check(m5::CheckpointFingerprint(model, &error) == fingerprint,
+        "the fingerprint changes between calls");
+  Check(m5::CheckpointFingerprint(std::filesystem::path(model) / "missing",
+                                  &error)
+            .empty(),
+        "a fingerprint for a missing checkpoint");
+
+  std::cout << "mistral5 checkpoint: " << source->Tensors().size()
+            << " tensors mapped and bound in " << seconds << " s, "
+            << scale_tensors << " scale tensors are powers of two, " << checked
+            << " linears requantize as in vLLM, fingerprint "
+            << fingerprint.substr(0, 16) << "\n";
+  return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  try {
+    const std::string mode = argc > 1 ? argv[1] : "";
+    if (mode == "quant")
+      return TestQuant();
+    if (mode == "checkpoint") {
+      const char* model =
+          argc > 2 ? argv[2] : std::getenv("GUFO_MISTRAL5_MODEL");
+      if (model == nullptr || *model == '\0') {
+        std::cout << "GUFO_MISTRAL5_MODEL is not set; skipping\n";
+        return 77;
+      }
+      return TestCheckpoint(model);
+    }
+    std::cerr << "usage: mistral5_checkpoint_test quant | checkpoint [MODEL]\n";
+    return 2;
+  } catch (const std::exception& error) {
+    std::cerr << "FAIL: " << error.what() << "\n";
+    return 1;
+  }
+}

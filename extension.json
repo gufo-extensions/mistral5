@@ -1,0 +1,65 @@
+{
+  "schema": 1,
+  "name": "mistral5",
+  "version": "0.1.0",
+  "api_version": ">= 0.3.76",
+  "depends": [],
+  "platforms": ["linux"],
+  "entry": "mistral5_register",
+  "registration_target": "gufo_mistral5",
+  "targets": {
+    "gufo_mistral5": { "requires": [] },
+    "gufo_mistral5_hip": { "requires": ["hip"] },
+    "gufo_mistral5_text": { "requires": ["hip"] },
+    "mistral5_config_test": { "requires": ["testing"], "role": "test" },
+    "mistral5_probe_test": { "requires": ["testing"], "role": "test" },
+    "mistral5_tekken_test": { "requires": ["testing"], "role": "test" },
+    "mistral5_chat_template_test": { "requires": ["testing"], "role": "test" },
+    "mistral5_checkpoint_test": { "requires": ["testing"], "role": "test" },
+    "mistral5_tool_calls_test": { "requires": ["testing"], "role": "test" },
+    "mistral5_forward_test": { "requires": ["hip", "testing"], "role": "test" },
+    "mistral5_products_test": { "requires": ["hip", "testing"], "role": "test" },
+    "mistral5_forward_probe": { "requires": ["hip", "testing"], "role": "test" }
+  },
+  "providers": [
+    {
+      "id": "mistral5-nano",
+      "capability": "text_generation",
+      "keys": ["safetensors:nemochonk"],
+      "model_ids": ["mistral-5-nano"],
+      "target": "gufo_mistral5_text",
+      "entry": "mistral5_provider_register"
+    }
+  ],
+  "models": [
+    {
+      "id": "mistral-5-nano",
+      "provider": "mistral5-nano",
+      "license": "Mistral 5 Ecosystem Open-Weight License",
+      "description": "Mistral 5 Nano Preview (NemoChonk Nano 95B-A7B), Mistral's MXFP4/FP8 checkpoint",
+      "components": [
+        {
+          "role": "weights",
+          "option": "--model",
+          "install": "required",
+          "entry": ".",
+          "source": {
+            "hf": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+            "revision": "9cd610c3f4de49ebdaed5ca745acee74757713d6"
+          },
+          "include": [
+            "params.json",
+            "tekken.json",
+            "consolidated.safetensors.index.json",
+            "consolidated-00001-of-00004.safetensors",
+            "consolidated-00002-of-00004.safetensors",
+            "consolidated-00003-of-00004.safetensors",
+            "consolidated-00004-of-00004.safetensors",
+            "LICENSE.md"
+          ]
+        }
+      ]
+    }
+  ],
+  "licenses": ["LICENSE", "THIRD_PARTY_NOTICES.md", "licenses/lfm3-gufo-extension.txt"]
+}

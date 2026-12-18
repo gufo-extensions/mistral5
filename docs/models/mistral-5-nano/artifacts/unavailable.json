@@ -1,0 +1,14 @@
+{
+  "single-ar": {
+    "*": "llama.cpp has no support for this model yet: the ports ggml-org/llama.cpp#35028 and #35025 are in review, and their GGUF format is not settled."
+  },
+  "multi-ar": {
+    "*": "llama.cpp has no support for this model yet: the ports ggml-org/llama.cpp#35028 and #35025 are in review, and their GGUF format is not settled."
+  },
+  "loading": {
+    "*": "llama.cpp has no support for this model yet: the ports ggml-org/llama.cpp#35028 and #35025 are in review, and their GGUF format is not settled."
+  },
+  "memory": {
+    "*": "llama.cpp has no support for this model yet: the ports ggml-org/llama.cpp#35028 and #35025 are in review, and their GGUF format is not settled."
+  }
+}

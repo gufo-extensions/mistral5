@@ -1,0 +1,77 @@
+{
+  "artifactType": "model-bench-table",
+  "fingerprint": {
+    "canonical": {
+      "cppStandard": "C++20",
+      "cpuArchitecture": "x86_64",
+      "cpuLogicalCores": 32,
+      "cpuModel": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+      "cpuPhysicalCores": 16,
+      "cxxCompiler": "GCC 15.2.0",
+      "gpuArchitecture": "gfx1151",
+      "gpuComputeUnits": 40,
+      "gpuDriver": "amdgpu",
+      "gpuName": "AMD Radeon 8060S Graphics",
+      "gpuPciId": "1002:1586",
+      "kernelRelease": "7.0.0-48-generic",
+      "memoryTotalBytes": 131738529792,
+      "memoryType": "LPDDR5X (Unified)",
+      "rocmVersion": "10.1.0",
+      "schemaVersion": "1.0.0"
+    },
+    "fingerprintId": "e31adfccd65bd32aca166911899d120f58d330436a235db0302a6fd8aa99dcbb",
+    "schemaVersion": "1.0.0"
+  },
+  "measuredOn": "2026-12-18",
+  "mode": null,
+  "model": {
+    "id": "Mistral 5 Nano 95B-A7B",
+    "variant": null
+  },
+  "notes": [
+    "peak device-global hipMemGetInfo used bytes (total - free), sampled every 250 ms during the request; idle_gib is the same counter before the server started",
+    "server mode: ar"
+  ],
+  "referenceName": "llama.cpp",
+  "rows": {
+    "16K prefix, pp4096 + tg128": {
+      "command": "gufo serve --port 49257 --sessions 1 llm --model 9cd610c3f4de49ebdaed5ca745acee74757713d6 --context 131072 --served-model-name bench --think off --max-pending-per-client 8",
+      "gib": 58.16,
+      "idle_gib": 0.0
+    },
+    "pp2048 + tg128": {
+      "command": "gufo serve --port 49257 --sessions 1 llm --model 9cd610c3f4de49ebdaed5ca745acee74757713d6 --context 131072 --served-model-name bench --think off --max-pending-per-client 8",
+      "gib": 57.54,
+      "idle_gib": 0.0
+    }
+  },
+  "schemaVersion": 1,
+  "server": {
+    "command": [
+      "gufo",
+      "serve",
+      "--port",
+      "49257",
+      "--sessions",
+      "1",
+      "llm",
+      "--model",
+      "9cd610c3f4de49ebdaed5ca745acee74757713d6",
+      "--context",
+      "131072",
+      "--served-model-name",
+      "bench",
+      "--think",
+      "off",
+      "--max-pending-per-client",
+      "8"
+    ]
+  },
+  "source": {
+    "buildMode": "nix-release",
+    "dirty": true,
+    "revision": "06aea4c2a05a199eb053e10a14ec6ee4b858673f"
+  },
+  "table": "memory",
+  "target": "gufo"
+}

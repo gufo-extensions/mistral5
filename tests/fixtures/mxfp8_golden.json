@@ -1,0 +1,110 @@
+{
+ "generator": "tools/reference/mxfp8_golden.py",
+ "torch": "2.15.0+cpu",
+ "tensors": [
+  {
+   "name": "layers.5.attention.wk",
+   "rows": 256,
+   "cols": 3072,
+   "codes_sha256": "64dc263410178be5d425f778ab9f7db658be3f12b472ea17a22ec521ae3ced97",
+   "exponents_sha256": "727c0acc246074338cde2000196218baf29e019d572db12c95f93fdf925e51d9",
+   "first_codes": [
+    241,
+    97,
+    228,
+    240,
+    216,
+    113,
+    106,
+    98,
+    242,
+    227,
+    108,
+    100,
+    253,
+    100,
+    106,
+    110
+   ],
+   "on_grid_fraction": 0.0621
+  },
+  {
+   "name": "layers.5.attention.indexer.wq_b",
+   "rows": 512,
+   "cols": 3072,
+   "codes_sha256": "a53f32fbfdb9a8b21e060e019d3d5cb2a354c943fb65be472f63e86b1ea8249a",
+   "exponents_sha256": "31e8123ea0f8d398a68f3e3daa9920c729ffff2bb09b946c4f6898522002248d",
+   "first_codes": [
+    238,
+    218,
+    240,
+    116,
+    88,
+    235,
+    106,
+    120,
+    245,
+    107,
+    112,
+    240,
+    120,
+    106,
+    223,
+    229
+   ],
+   "on_grid_fraction": 0.0529
+  },
+  {
+   "name": "layers.1.ffn.ffn.w2",
+   "rows": 3072,
+   "cols": 12288,
+   "codes_sha256": "4a86aa402d7f62c6e74611088594017277950f29e9da55516a4fd5afa8ae0608",
+   "exponents_sha256": "a9cb53d912748181855059d51288957313ee16f4d933508acc34a4092a62967a",
+   "first_codes": [
+    236,
+    122,
+    204,
+    193,
+    116,
+    109,
+    88,
+    114,
+    234,
+    120,
+    90,
+    101,
+    115,
+    244,
+    112,
+    242
+   ],
+   "on_grid_fraction": 0.0602
+  },
+  {
+   "name": "mtp_linear",
+   "rows": 3072,
+   "cols": 6144,
+   "codes_sha256": "6c2ace827b8df277aba0367383ce64a8c7b504d0aaafa4ad76270f816f3d3ebc",
+   "exponents_sha256": "e0f3ba5d01229dc3deffd67777227a57763dc52ea04888bbaa00d72ff5b8f40e",
+   "first_codes": [
+    105,
+    226,
+    223,
+    97,
+    239,
+    169,
+    245,
+    111,
+    236,
+    76,
+    103,
+    243,
+    98,
+    79,
+    108,
+    119
+   ],
+   "on_grid_fraction": 0.0626
+  }
+ ]
+}
