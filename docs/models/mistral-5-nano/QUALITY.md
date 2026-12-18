@@ -2,10 +2,12 @@
 
 There is no capability score yet. This page records numerical checks of the
 HIP runtime against the extension's CPU reference, the extension's tests and
-Gufo's functional API suites, measured December 18, 2026, with the code of
-release 0.1.0 and Mistral's checkpoint at revision `9cd610c3`: the numerical
-checks on Gufo 0.41.0 (`06aea4c2`), the tests on 0.41.0 and 0.43.0, the
-suites on 0.43.0 (`b4ffa663`).
+Gufo's functional API suites, measured December 18, 2026, with Mistral's
+checkpoint at revision `9cd610c3`: with the code of release 0.1.0 the
+numerical checks on Gufo 0.41.0 (`06aea4c2`), the tests on 0.41.0 and
+0.43.0, the text suites on 0.43.0 (`b4ffa663`); with the code of 0.2.0
+(not yet released) the image checks and suites on 0.43.0 and the tests on
+both.
 
 ## The reference
 
@@ -120,7 +122,7 @@ of rounding points.
 
 ## Extension tests
 
-The 11 `mistral5.*` ctests pass:
+The 14 `mistral5.*` ctests pass:
 
 - `mistral5.config`, `mistral5.probe`: the checkpoint's `params.json` and
   the directory probe.
@@ -138,6 +140,10 @@ The 11 `mistral5.*` ctests pass:
   largest relative errors are 2.7e-8 to 2.4e-7 for BF16 weights and 4.1e-7
   to 7.2e-7 for MXFP8; the routed experts' BF16 outputs are within
   2.8e-3.
+- `mistral5.vision_preprocess`, `mistral5.vision`, `mistral5.vision_prompt`:
+  image preprocessing (bit-identical to mistral-common), the GPU vision
+  encoder against the CPU reference, and the images of a chat prompt
+  ([spec/vision.md](spec/vision.md), section 10).
 
 ## Functional API suites
 
@@ -185,6 +191,49 @@ was the same. Of the seven suites outside `all`, `cache-stalls` and
 | `batch` | fail | Needs several sessions decoded in one pass (`physical_execution_width`); the runner decodes one session per step so far. |
 | `prefill-scheduling` (outside `all`) | fail | The short request's first text must arrive while an 8,861-token prompt is still in prefill. The pass is split into four groups of blocks with a decode step between two groups (at most one group per 512 tokens), which brought the longest wait between two of its tokens from 1.77 s to 0.68 s. But the short answer comes after 21 reasoning tokens, and the long prompt finishes first. With passes of 256 tokens the suite passed, at a third of the prefill rate. |
 
+## Images
+
+The image path (preprocessing, encoder, placement, cache identities) is
+specified in [spec/vision.md](spec/vision.md); section 10 there has the
+encoder's checks against the reference.
+
+### Against the reference
+
+`forward.py --image` runs the chat "Which shapes do you see in this image,
+and what colour is each?" with the 224×224 test image of three shapes (64
+image rows, a 102-token prompt) and 40 greedy tokens, with mistral-common's
+preprocessing and the PyTorch encoder. `mistral5_forward_probe` places the
+reference's image rows at the `[IMG]` tokens, or with `--image` the rows of
+the GPU encoder from the same PNG file:
+
+| Image rows | Distance to the reference's rows | Passes with the reference's token | Logits after the prompt | Logits over 41 passes, median |
+| --- | --- | --- | --- | --- |
+| reference | 0 | 41 of 41 | 4.9e-2 | 1.4e-2 |
+| GPU encoder | 5.3e-2 | 41 of 41 | 6.3e-2 | 1.8e-2 |
+
+Distances are relative (‖a − b‖ / ‖b‖). The encoder's 5.3e-2 is the size
+of the reference's own BF16 error (spec/vision.md, 9 and 10). Both answers
+start "[THINK]I need respond to image shapes colors. Should inspect: red
+circle top left, blue square top right, green triangle bottom center."
+
+Through `gufo prompt --image` at reasoning effort `low`, greedy, the answer
+for the same image lists a red circle in the upper left, a blue square in
+the upper right and a green upward-pointing triangle near the bottom
+center; a 640×480 rendering of it (a 461-token prompt) gives the same three
+shapes and places.
+
+### Functional suites with images
+
+The suites ran as the text suites, with `--mmproj "$M"` (the checkpoint
+itself) and `--expected-input-modalities text,image`.
+
+| Suite | Result | Reason |
+| --- | --- | --- |
+| `discovery`, `openai-count-tokens`, `messages-image-counts` | pass | |
+| `messages-count-tokens` | pass alone; fails after an image request | Its first request must not reuse anything, but an image request leaves a checkpoint where its image starts: after `<s>`, the settings block and `[INST]`, 14 tokens every v15 prompt at the same effort starts with. Gufo's own image models give the text before the first image the identity of a text prompt too. |
+| `image-inputs`, `image-count`, `tool-images` | fail; pass with room for the thought | Their answers are capped at 16 or 32 tokens with thinking off and their assertions expect no thought, unlike the text suites under `--thinking-off-reasons`. The thought is right ("Image solid red."). With the caps widened by the harness's own `answer_room`, `no_reasoning` in place of the no-thought assertions, and `image-count`'s context-limit case sized for this model's 30 tokens per 128-pixel image instead of Qwen's 64 (513 such images fit 32,768 tokens here, so the case expects 1,093), all three pass: every PNG, JPEG and WebP spelling, invalid uploads refused with 400, 17 images per request with full reuse on retry and in the continued conversation, the context limit refused before any encoding, and images in tool results. |
+| `image-detail` | fail | Asserts Qwen's token counts (1,536 at `auto`, 160 at `low`). Here the 1536×1024 image takes 2,072 tokens at `auto` and 260 at `low` (prompts of 2,095 and 283 tokens), and the `low` request reuses only the text before the image, as the suite requires. |
+
 ## Reproduce
 
 ```sh
@@ -201,9 +250,27 @@ mistral5_forward_probe "$M" chat_high.safetensors --steps 1 --dump trace.safeten
 python3 tools/reference/forward.py "$M" --check-blocks trace.safetensors
 GUFO_MISTRAL5_MODEL="$M" ctest -R '^mistral5\.'
 
+# Images: the reference with an image file, then the probe with the
+# reference's rows and with the GPU encoder's.
+python3 tools/reference/forward.py "$M" --image shapes.png --generate 40 \
+  --chat "Which shapes do you see in this image, and what colour is each?" \
+  --save shapes.safetensors
+mistral5_forward_probe "$M" shapes.safetensors
+mistral5_forward_probe "$M" shapes.safetensors --image shapes.png
+
 # Gufo's functional suites (from the Gufo checkout; a new output directory per run):
 python3 tests/functional/run.py --output build/functional/mistral5 \
   --sampling-preset provider --thinking-off-reasons --record-baseline \
   --expected-input-modalities text --suite all -- \
   build/gufo serve llm --model "$M" --context 32768 --sessions 4
+# The image suites:
+python3 tests/functional/run.py --output build/functional/mistral5-images \
+  --sampling-preset provider --thinking-off-reasons --record-baseline \
+  --expected-input-modalities text,image --suite image-inputs --suite image-count \
+  --suite tool-images --suite image-detail -- \
+  build/gufo serve llm --model "$M" --mmproj "$M" --context 32768 --sessions 4
 ```
+
+`shapes.png` is `vision.py`'s generated image, saved with
+`python3 -c "import sys; sys.path.insert(0, 'tools/reference'); import vision;
+vision.generate('gen:shapes:224x224').save('shapes.png')"`.

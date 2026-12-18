@@ -3,24 +3,30 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <functional>
 #include <gufo/ext/component_cache_resources.hpp>
 #include <gufo/ext/host_budget.hpp>
 #include <initializer_list>
+#include <map>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
 #include "chat_template.hpp"
 #include "continuation_adapter.hpp"
 #include "engine.hpp"
+#include "kernels/rocm/device_model.hpp"
 #include "tekken.hpp"
 #include "tool_calls.hpp"
+#include "vision_encoder.hpp"
+#include "vision_prompt.hpp"
 
 namespace gufo::models::mistral5 {
 
@@ -45,6 +51,34 @@ constexpr std::uint32_t kDefaultContext = 131072;
 // pass); a short remainder deep in a long context may take more.
 constexpr std::size_t kMaxPrefillLayerGroups = 8;
 
+/// Names the GPU encoder whose embeddings image identities stand for; a
+/// change of its arithmetic must change it (spec vision.md 10).
+constexpr std::string_view kEncoderIdentity =
+    "mistral5-vision-gpu-v1;products=bf16-seg256;attention=flash-st-bf16p";
+
+/// Beside decoding sessions an image's encoding lets them decode about this
+/// often (Gufo asks prompts for a layer group per 250 ms).
+constexpr auto kEncoderYieldInterval = std::chrono::milliseconds(250);
+
+/// One image's embedding rows on the device, BF16 [rows][hidden].
+class DeviceRows {
+public:
+  explicit DeviceRows(std::size_t values) {
+    if (hipMalloc(reinterpret_cast<void**>(&data_), values * 2) != hipSuccess)
+      data_ = nullptr;
+  }
+  ~DeviceRows() {
+    if (data_ != nullptr)
+      static_cast<void>(hipFree(data_));
+  }
+  DeviceRows(const DeviceRows&) = delete;
+  DeviceRows& operator=(const DeviceRows&) = delete;
+  [[nodiscard]] std::uint16_t* data() const noexcept { return data_; }
+
+private:
+  std::uint16_t* data_{nullptr};
+};
+
 /// One cache slot's session and the host copy of its frontier's logits.
 class State final : public TextRunnerState {
 public:
@@ -58,10 +92,15 @@ public:
   std::vector<float> logits;
   /// The host copy matches the session's frontier.
   bool logits_ready{false};
+  /// The current prompt's images, and the embeddings of those that prefill
+  /// has reached but not yet passed, by image index.
+  std::shared_ptr<const VisionPrompt> vision;
+  std::map<std::size_t, std::shared_ptr<const DeviceRows>> embeddings;
 
   void Invalidate() noexcept override {
     (void)adapter_->Invalidate(*slot_);
     logits_ready = false;
+    embeddings.clear();
   }
 
 private:
@@ -76,6 +115,37 @@ const State& Get(const TextRunnerState& state) {
   return dynamic_cast<const State&>(state);
 }
 
+/// The images of a prompt with images, travelling with its request. A
+/// prefix ending at or before an image holds only the images before it.
+struct VisionContext final : TextPromptContext {
+  explicit VisionContext(std::shared_ptr<const VisionPrompt> images)
+      : prompt(std::move(images)) {
+    cache_identity = prompt->cache_identity;
+    for (std::size_t i = 0; i < prompt->images.size(); ++i)
+      cache_prefixes.push_back(
+          {prompt->images[i].offset, prompt->prefix_identities[i]});
+  }
+
+  // The trunk is causal: prefill may stop anywhere, also inside an image,
+  // so the default PrefillStop applies.
+  [[nodiscard]] std::shared_ptr<const TextPromptContext> Realigned(
+      std::span<const TextRunnerToken> tokens, std::size_t common,
+      std::size_t seam, std::size_t aligned_seam) const override {
+    auto moved = RealignImages(*prompt, tokens, common, seam, aligned_seam);
+    if (!moved)
+      return nullptr;
+    return std::make_shared<VisionContext>(
+        std::make_shared<const VisionPrompt>(std::move(*moved)));
+  }
+
+  std::shared_ptr<const VisionPrompt> prompt;
+};
+
+bool HasImages(const ChatRequest& request) {
+  return std::ranges::any_of(request.messages,
+                             [](const auto& m) { return !m.images.empty(); });
+}
+
 TokenId Special(const Tekken& tokenizer, std::string_view name) {
   const auto id = tokenizer.SpecialId(name);
   if (!id)
@@ -86,8 +156,10 @@ TokenId Special(const Tekken& tokenizer, std::string_view name) {
 class Runner final : public HipTextModelRunner {
 public:
   Runner(std::shared_ptr<Model> model, std::shared_ptr<const Tekken> tokenizer,
-         std::uint32_t context, std::string artifact_fingerprint)
+         std::uint32_t context, std::string artifact_fingerprint,
+         std::unique_ptr<VisionEncoder> encoder)
       : model_(std::move(model)),
+        encoder_(std::move(encoder)),
         tokenizer_(std::move(tokenizer)),
         context_(context),
         vocabulary_(model_->config().vocab_size),
@@ -116,6 +188,16 @@ public:
       identity = process.str();
     }
     component_identity_.assign(identity.begin(), identity.end());
+    if (encoder_) {
+      image_tokens_ = ImageTokensOf(encoder_->config());
+      // A prefill step holds the rows of the images it reaches: at most its
+      // tokens' worth, plus the rest of an image cut at either end.
+      const std::size_t image_rows =
+          static_cast<std::size_t>(encoder_->max_patches()) /
+          (image_tokens_.spatial_merge_size * image_tokens_.spatial_merge_size);
+      image_rows_bytes_ =
+          (kPrefillChunk + 2 * image_rows) * model_->config().hidden_size * 2;
+    }
   }
 
   std::unique_ptr<ComponentCacheResources> CreateComponentCacheResources(
@@ -149,6 +231,7 @@ public:
         .max_context = context_,
         .capabilities =
             {
+                .supports_vision = encoder_ != nullptr,
                 .incremental_prefill = true,
                 .final_token_advance_required = true,
                 .incremental_text_is_exact = true,
@@ -170,10 +253,14 @@ public:
     if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess)
       capacity = free_bytes;
     return {
-        .resident_weights_bytes = model_->ResidentBytes(),
+        // The encoder's scratch is allocated with the weights.
+        .resident_weights_bytes =
+            model_->ResidentBytes() + (encoder_ ? encoder_->ScratchBytes() : 0),
         .state_capacity_bytes = capacity,
         .per_request_state_bytes = model_->SessionBytes(context_),
-        .temporary_scratch_bytes = std::nullopt,
+        // Image embedding rows between their encoding and their prefill.
+        .temporary_scratch_bytes =
+            encoder_ ? std::optional(image_rows_bytes_) : std::nullopt,
         .retained_snapshot_capacity_bytes = HostSnapshotBudgetBytes(),
         .retained_snapshot_ceiling_bytes = HostSnapshotCeilingBytes(),
         .requires_device_runtime_lock = true,
@@ -257,46 +344,38 @@ public:
   }
   std::optional<TextPreparedPrompt> PreparePrompt(
       const ChatRequest& request) const override {
+    if (HasImages(request))
+      return PrepareImagePrompt(request);
     auto prepared = TextModelRunner::PreparePrompt(request);
     if (!prepared)
       return prepared;
-    // The stable cache boundary is where the prompt agrees with every way
-    // the conversation goes on: the reply and the next user turn, or another
-    // user turn without a reply (a client that dropped a cancelled reply).
-    // v15 merges consecutive user messages into one [INST] block, joined by
-    // "\n\n", which can change the last tokens of the user text; otherwise
-    // the whole prompt agrees, since v15 appends nothing for generation and
-    // places tools and settings before the first turn.
-    const auto& tokens = prepared->tokens;
-    std::size_t common = tokens.size();
-    bool agreed = false;
-    const auto agree =
-        [&](std::initializer_list<std::pair<ext::ChatRole, std::string_view>>
-                turns) {
-          auto continuation = request;
-          for (const auto& [role, text] : turns)
-            continuation.messages.emplace_back(role, std::string(text));
-          try {
-            const auto continued = Encode(continuation);
-            common = std::min(
-                common, static_cast<std::size_t>(
-                            std::mismatch(tokens.begin(), tokens.end(),
-                                          continued.begin(), continued.end())
-                                .first -
-                            tokens.begin()));
-            agreed = true;
-          } catch (const std::invalid_argument&) {
-            // Not a valid continuation of this conversation.
-          }
-        };
-    agree({{ext::ChatRole::kAssistant, "a"}, {ext::ChatRole::kUser, "a"}});
-    agree({{ext::ChatRole::kUser, "a"}});
-    agree({{ext::ChatRole::kUser, "."}});
-    if (!agreed)
-      common = 0;
-    // Zero keeps the complete prompt as the stable checkpoint.
-    prepared->cache_prefix_tokens = common == tokens.size() ? 0 : common;
+    const std::vector<TokenId> tokens(prepared->tokens.begin(),
+                                      prepared->tokens.end());
+    prepared->cache_prefix_tokens = StableBoundary(request, tokens, nullptr);
     return prepared;
+  }
+  std::optional<std::size_t> CountPromptTokens(
+      const ChatRequest& request) const override {
+    if (!HasImages(request))
+      return TextModelRunner::CountPromptTokens(request);
+    // Sized as generation prepares it, without resizing the pixels.
+    return Encode(request).size();
+  }
+  void SetPromptContext(
+      TextRunnerState& state,
+      std::shared_ptr<const TextPromptContext> context) const override {
+    std::shared_ptr<const VisionPrompt> prompt;
+    if (context) {
+      const auto* images = dynamic_cast<const VisionContext*>(context.get());
+      if (images == nullptr)
+        throw std::invalid_argument("invalid Mistral 5 prompt context");
+      prompt = images->prompt;
+    }
+    auto& s = Get(state);
+    if (prompt != s.vision) {
+      s.vision = std::move(prompt);
+      s.embeddings.clear();
+    }
   }
   std::string Decode(std::span<const TextRunnerToken> tokens) const override {
     std::string text;
@@ -341,11 +420,39 @@ public:
       Session& session;
       ~ClearYield() { session.SetPrefillYield(1, {}); }
     } clear_yield{*s.session};
+    // The embeddings of the images this step reaches, encoded on first use.
+    // The trunk is causal, so a step may end inside an image.
+    std::vector<InputRows> rows;
+    if (s.vision) {
+      for (std::size_t i = 0; i < s.vision->images.size(); ++i) {
+        const PromptImage& image = s.vision->images[i];
+        if (std::size_t{image.offset} + image.tokens <= offset ||
+            image.offset >= offset + consumed)
+          continue;
+        auto& embedding = s.embeddings[i];
+        if (!embedding)
+          embedding = EncodeImage(image, yield);
+        const std::size_t hidden = model_->config().hidden_size;
+        for (std::uint32_t r = 0; r < image.grid.rows; ++r)
+          rows.push_back(
+              {.position = image.RowPosition(r * image.grid.columns),
+               .count = image.grid.columns,
+               .rows = embedding->data() +
+                       std::size_t{r} * image.grid.columns * hidden});
+      }
+    }
     std::string error;
-    if (!s.session->Append(
-            tokens,
-            decode_ready ? std::span<float>(s.logits) : std::span<float>(),
-            &error))
+    const bool appended = s.session->Append(
+        tokens, decode_ready ? std::span<float>(s.logits) : std::span<float>(),
+        rows, &error);
+    // Images this step finished are not read again unless a restore returns
+    // before them, which encodes them anew.
+    if (s.vision)
+      std::erase_if(s.embeddings, [&](const auto& entry) {
+        const PromptImage& image = s.vision->images[entry.first];
+        return std::size_t{image.offset} + image.tokens <= offset + consumed;
+      });
+    if (!appended)
       throw std::runtime_error("Mistral 5 prefill failed: " + error);
     s.logits_ready = decode_ready;
     return {.consumed_tokens = consumed, .decode_ready = decode_ready};
@@ -431,14 +538,126 @@ private:
     flush(text.size());
   }
 
-  std::vector<TokenId> Encode(const ChatRequest& request) const {
+  /// The prompt of `request`; its images' placeholders come from `catalog`
+  /// (a new one when null).
+  EncodedChat EncodeFull(const ChatRequest& request,
+                         ImageCatalog* catalog) const {
     ChatEncodeOptions options;
     options.effort = SelectReasoningEffort(request.reasoning, "auto");
+    std::optional<ImageCatalog> local;
+    if (HasImages(request)) {
+      if (!encoder_)
+        throw std::invalid_argument(
+            "Mistral 5 Nano was started without its vision encoder "
+            "(--no-vision)");
+      if (catalog == nullptr)
+        catalog = &local.emplace(*tokenizer_, image_tokens_);
+      options.images = catalog->Placeholders();
+    }
     std::string error;
     auto encoded = EncodeChat(*tokenizer_, request, options, &error);
     if (!encoded)
       throw std::invalid_argument(error);
-    return std::move(encoded->tokens);
+    return std::move(*encoded);
+  }
+  std::vector<TokenId> Encode(const ChatRequest& request) const {
+    return EncodeFull(request, nullptr).tokens;
+  }
+
+  /// The stable cache boundary of `request`'s prompt `tokens` (0: the whole
+  /// prompt): where it agrees with every way the conversation goes on, the
+  /// reply and the next user turn, or another user turn without a reply (a
+  /// client that dropped a cancelled reply). v15 merges consecutive user
+  /// messages into one [INST] block, joined by "\n\n", which can change the
+  /// last tokens of the user text; otherwise the whole prompt agrees, since
+  /// v15 appends nothing for generation and places tools and settings before
+  /// the first turn.
+  std::size_t StableBoundary(const ChatRequest& request,
+                             const std::vector<TokenId>& tokens,
+                             ImageCatalog* catalog) const {
+    std::size_t common = tokens.size();
+    bool agreed = false;
+    const auto agree =
+        [&](std::initializer_list<std::pair<ext::ChatRole, std::string_view>>
+                turns) {
+          auto continuation = request;
+          for (const auto& [role, text] : turns)
+            continuation.messages.emplace_back(role, std::string(text));
+          try {
+            const auto continued = EncodeFull(continuation, catalog).tokens;
+            common = std::min(
+                common, static_cast<std::size_t>(
+                            std::mismatch(tokens.begin(), tokens.end(),
+                                          continued.begin(), continued.end())
+                                .first -
+                            tokens.begin()));
+            agreed = true;
+          } catch (const std::invalid_argument&) {
+            // Not a valid continuation of this conversation.
+          }
+        };
+    agree({{ext::ChatRole::kAssistant, "a"}, {ext::ChatRole::kUser, "a"}});
+    agree({{ext::ChatRole::kUser, "a"}});
+    agree({{ext::ChatRole::kUser, "."}});
+    if (!agreed)
+      common = 0;
+    // Zero keeps the complete prompt as the stable checkpoint.
+    return common == tokens.size() ? 0 : common;
+  }
+
+  /// A prompt with images: its tokens, and a context holding the images'
+  /// patches and cache identities.
+  std::optional<TextPreparedPrompt> PrepareImagePrompt(
+      const ChatRequest& request) const {
+    ImageCatalog catalog(*tokenizer_, image_tokens_);
+    auto encoded = EncodeFull(request, &catalog);
+    const std::size_t boundary =
+        StableBoundary(request, encoded.tokens, &catalog);
+    auto prompt = std::make_shared<const VisionPrompt>(
+        ExpandImages(std::move(encoded), catalog, kEncoderIdentity, true));
+    auto context = std::make_shared<VisionContext>(prompt);
+    TextPreparedPrompt prepared;
+    prepared.tokens.assign(prompt->tokens.begin(), prompt->tokens.end());
+    prepared.context = std::move(context);
+    prepared.cache_prefix_tokens = boundary;
+    return prepared;
+  }
+
+  /// `image`'s embedding rows, encoded now. Beside decoding sessions
+  /// (`yield`), the encoding lets them decode between its layers about every
+  /// kEncoderYieldInterval and after its last layer.
+  std::shared_ptr<const DeviceRows> EncodeImage(
+      const PromptImage& image, const std::function<void()>& yield) const {
+    if (!encoder_ || !image.patches)
+      throw std::logic_error("Mistral 5 image prompt without its patches");
+    auto rows = std::make_shared<DeviceRows>(std::size_t{image.Rows()} *
+                                             model_->config().hidden_size);
+    if (rows->data() == nullptr)
+      throw std::runtime_error("Mistral 5 could not allocate image rows");
+    VisionEncoder::LayerCallback after_layer;
+    auto last = std::chrono::steady_clock::now();
+    const int layers = static_cast<int>(encoder_->config().num_layers);
+    if (yield)
+      after_layer = [&](int layer) {
+        // The layer's work is queued: wait for it, so that the interval is
+        // the device's.
+        if (hipStreamSynchronize(encoder_->stream()) != hipSuccess)
+          return;
+        const auto now = std::chrono::steady_clock::now();
+        if (layer + 1 == layers || now - last >= kEncoderYieldInterval) {
+          yield();
+          last = std::chrono::steady_clock::now();
+        }
+      };
+    std::string error;
+    if (!encoder_->Encode(*image.patches, static_cast<int>(image.patch_rows),
+                          static_cast<int>(image.patch_columns), rows->data(),
+                          &error, after_layer) ||
+        hipStreamSynchronize(encoder_->stream()) != hipSuccess)
+      throw std::runtime_error(
+          "Mistral 5 image encoding failed: " +
+          (error.empty() ? std::string("HIP error") : error));
+    return rows;
   }
 
   /// After a restore or a failure the host copy of the frontier is stale.
@@ -452,6 +671,11 @@ private:
   }
 
   std::shared_ptr<Model> model_;
+  /// Null without the vision encoder (--no-vision); declared after model_,
+  /// whose DeviceVision it reads, so that it is destroyed first.
+  std::unique_ptr<VisionEncoder> encoder_;
+  ImageTokenConfig image_tokens_;
+  std::size_t image_rows_bytes_{0};
   std::shared_ptr<const Tekken> tokenizer_;
   std::uint32_t context_;
   std::size_t vocabulary_;
@@ -473,8 +697,20 @@ std::shared_ptr<ext::TextModelRunner> CreateMistral5TextRunner(
   };
   if (options.speculative.backend != ext::TextSpeculativeBackend::kDisabled)
     return fail("Mistral 5 Nano has no speculative decoding yet");
-  if (!options.vision_model_path.empty())
-    return fail("Mistral 5 Nano takes no images yet");
+  // The vision encoder is part of the checkpoint: --mmproj may name only
+  // the model itself (or a file of it), as clients that ask for vision by
+  // that option do.
+  if (!options.vision_model_path.empty()) {
+    std::error_code ignored;
+    const auto model =
+        std::filesystem::weakly_canonical(options.model_path, ignored);
+    const auto mmproj =
+        std::filesystem::weakly_canonical(options.vision_model_path, ignored);
+    if (mmproj != model && mmproj.parent_path() != model)
+      return fail(
+          "Mistral 5 Nano's vision encoder is part of its checkpoint; "
+          "--mmproj may only name the model");
+  }
   std::string config_error;
   const auto config = LoadConfig(options.model_path, &config_error);
   if (!config)
@@ -489,11 +725,29 @@ std::shared_ptr<ext::TextModelRunner> CreateMistral5TextRunner(
       error);
   if (!tokenizer)
     return nullptr;
+  // The vision encoder loads unless --no-vision (3.2 GiB of weights and
+  // 0.6 GiB of scratch).
+  const bool* no_vision =
+      ext::FindOption<bool>(options.provider_options, "--no-vision");
+  if (!options.vision_model_path.empty() && !config->vision)
+    return fail("this checkpoint has no vision encoder");
+  if (no_vision != nullptr && *no_vision && !options.vision_model_path.empty())
+    return fail("--no-vision and --mmproj contradict each other");
   ModelOptions model_options;
   model_options.max_context = context;
+  model_options.vision =
+      config->vision.has_value() && !(no_vision != nullptr && *no_vision);
   auto model = Model::Load(options.model_path, model_options, error);
   if (!model)
     return nullptr;
+  std::unique_ptr<VisionEncoder> encoder;
+  if (model->vision() != nullptr) {
+    const VisionConfig& vision = *config->vision;
+    const int side = static_cast<int>(vision.image_size / vision.patch_size);
+    encoder = VisionEncoder::Create(*model->vision(), side * side, error);
+    if (!encoder)
+      return nullptr;
+  }
   // A disk cache needs an identity that survives the process; `gufo serve`
   // leaves it to the runner.
   std::string fingerprint = options.disk_cache.model_artifact_fingerprint;
@@ -504,7 +758,7 @@ std::shared_ptr<ext::TextModelRunner> CreateMistral5TextRunner(
   }
   try {
     return std::make_shared<Runner>(std::move(model), tokenizer, context,
-                                    std::move(fingerprint));
+                                    std::move(fingerprint), std::move(encoder));
   } catch (const std::exception& e) {
     return fail(e.what());
   }

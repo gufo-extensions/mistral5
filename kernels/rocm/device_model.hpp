@@ -9,6 +9,7 @@
 
 #include "checkpoint.hpp"
 #include "config.hpp"
+#include "vision_image.hpp"
 #include "weights.hpp"
 
 namespace gufo::models::mistral5::rocm {
@@ -141,6 +142,74 @@ private:
   const float* final_norm_{nullptr};
   ConnectionFactors readout_;
   std::vector<DeviceBlock> blocks_;
+  std::vector<void*> allocations_;
+  std::size_t bytes_{0};
+};
+
+/// Reduction columns of the patch embedding: 3 * 14 * 14 = 588 values per
+/// patch, zero-padded to whole product steps.
+inline constexpr int kVisionPatchValues = 588;
+inline constexpr int kVisionPatchColumns = static_cast<int>(kPatchRowPitch);
+/// RoPE pairs per half of a vision head (rows, then columns): head dim / 4.
+inline constexpr int kVisionRopePairs = 32;
+
+struct DeviceVisionLayer {
+  const float* attention_norm{nullptr};
+  Bf16Matrix qkv;  ///< wq | wk | wv, [3 * hidden][hidden]
+  Bf16Matrix wo;   ///< [hidden][hidden]
+  const float* ffn_norm{nullptr};
+  Bf16Matrix w13;  ///< w1 (gate) | w3 (up), [2 * intermediate][hidden]
+  Bf16Matrix w2;   ///< [hidden][intermediate]
+};
+
+/// The vision encoder and projector on the device (spec vision.md 2, 4, 5):
+/// BF16 matrices as stored (the patch convolution as a [hidden][640]
+/// matrix over (c, i, j), zero beyond 588), norms widened to FP32, and the
+/// RoPE factors (cos, sin) of vision.md 4.3 per patch row and column.
+class DeviceVision {
+public:
+  ~DeviceVision();
+  DeviceVision(const DeviceVision&) = delete;
+  DeviceVision& operator=(const DeviceVision&) = delete;
+
+  [[nodiscard]] static std::unique_ptr<DeviceVision> Upload(
+      const VisionWeights& weights, const WeightSource& source,
+      const Config& config, std::string* error = nullptr);
+
+  [[nodiscard]] const VisionConfig& config() const noexcept { return config_; }
+  [[nodiscard]] int model_hidden() const noexcept { return model_hidden_; }
+  [[nodiscard]] const Bf16Matrix& patch() const noexcept { return patch_; }
+  [[nodiscard]] const float* ln_pre() const noexcept { return ln_pre_; }
+  [[nodiscard]] const std::vector<DeviceVisionLayer>& layers() const noexcept {
+    return layers_;
+  }
+  [[nodiscard]] const float* pre_mm_norm() const noexcept {
+    return pre_mm_norm_;
+  }
+  [[nodiscard]] const Bf16Matrix& merge() const noexcept { return merge_; }
+  [[nodiscard]] const Bf16Matrix& w_in() const noexcept { return w_in_; }
+  [[nodiscard]] const Bf16Matrix& w_out() const noexcept { return w_out_; }
+  /// VisionRopeTable's (cos, sin) pairs [side][kVisionRopePairs][2] for
+  /// patch rows and patch columns.
+  [[nodiscard]] const float* rope_rows() const noexcept { return rope_rows_; }
+  [[nodiscard]] const float* rope_cols() const noexcept { return rope_cols_; }
+  [[nodiscard]] std::size_t ResidentBytes() const noexcept { return bytes_; }
+
+private:
+  DeviceVision() = default;
+  friend struct VisionUploader;
+
+  VisionConfig config_;
+  int model_hidden_{0};
+  Bf16Matrix patch_;
+  const float* ln_pre_{nullptr};
+  std::vector<DeviceVisionLayer> layers_;
+  const float* pre_mm_norm_{nullptr};
+  Bf16Matrix merge_;
+  Bf16Matrix w_in_;
+  Bf16Matrix w_out_;
+  const float* rope_rows_{nullptr};
+  const float* rope_cols_{nullptr};
   std::vector<void*> allocations_;
   std::size_t bytes_{0};
 };

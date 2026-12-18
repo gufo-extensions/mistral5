@@ -313,6 +313,8 @@ Config Parse(const json::Value& root) {
     vision.ExpectSize("num_channels", 3);
     vision.ExpectBool("add_pre_mm_projector_layer_norm", true);
     vision.ExpectBool("adapter_bias", false);
+    vision.ExpectBool("projector_gelu_tanh_approximate", true);
+    vision.ExpectSize("max_image_size", v.image_size);
     config.vision = v;
   }
   return config;

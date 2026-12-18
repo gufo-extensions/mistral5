@@ -240,4 +240,50 @@ std::optional<CheckpointWeights> BindCheckpoint(const WeightSource& source,
   return out;
 }
 
+std::optional<VisionWeights> BindVision(const WeightSource& source,
+                                        const Config& config,
+                                        std::string* error) {
+  if (!config.vision) {
+    if (error != nullptr)
+      *error = "params.json has no vision_encoder";
+    return std::nullopt;
+  }
+  const VisionConfig& v = *config.vision;
+  Binder bind(source, config.quant_block);
+  const std::uint64_t hidden = v.hidden_size;
+  const std::uint64_t inner = v.intermediate_size;
+  const std::uint64_t merge = v.spatial_merge_size;
+  const std::uint64_t model = config.hidden_size;
+  const std::string at = "vision_encoder.";
+  VisionWeights out;
+  out.patch_conv = bind.Bf16(at + "patch_conv.weight",
+                             {hidden, 3, v.patch_size, v.patch_size});
+  out.ln_pre = bind.Bf16(at + "ln_pre.weight", {hidden});
+  for (std::uint32_t i = 0; i < v.num_layers && bind.ok(); ++i) {
+    const std::string l = at + "transformer.layers." + std::to_string(i) + ".";
+    out.layers.push_back({
+        .attention_norm = bind.Bf16(l + "attention_norm.weight", {hidden}),
+        .wq = bind.Bf16(l + "attention.wq.weight", {hidden, hidden}),
+        .wk = bind.Bf16(l + "attention.wk.weight", {hidden, hidden}),
+        .wv = bind.Bf16(l + "attention.wv.weight", {hidden, hidden}),
+        .wo = bind.Bf16(l + "attention.wo.weight", {hidden, hidden}),
+        .ffn_norm = bind.Bf16(l + "ffn_norm.weight", {hidden}),
+        .w1 = bind.Bf16(l + "feed_forward.w1.weight", {inner, hidden}),
+        .w3 = bind.Bf16(l + "feed_forward.w3.weight", {inner, hidden}),
+        .w2 = bind.Bf16(l + "feed_forward.w2.weight", {hidden, inner}),
+    });
+  }
+  out.pre_mm_norm = bind.Bf16("pre_mm_projector_norm.weight", {hidden});
+  out.merging_layer = bind.Bf16("patch_merger.merging_layer.weight",
+                                {hidden, hidden * merge * merge});
+  out.w_in = bind.Bf16("vision_language_adapter.w_in.weight", {model, hidden});
+  out.w_out = bind.Bf16("vision_language_adapter.w_out.weight", {model, model});
+  if (!bind.ok()) {
+    if (error != nullptr)
+      *error = bind.error();
+    return std::nullopt;
+  }
+  return out;
+}
+
 }  // namespace gufo::models::mistral5

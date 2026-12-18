@@ -3,10 +3,11 @@
 A Gufo source extension for Mistral 5 Nano Preview (`mistralai/NemoChonk-Nano-95B-A7B-Preview`,
 95.2B parameters, 6.7B active per token) on AMD Strix Halo (`gfx1151`).
 
-> **Status:** 0.1.0 builds against Gufo 0.43.0 (extension API 0.3). The text
-> model runs through `gufo serve llm`: chat with reasoning, tool calls,
-> structured output and Gufo's prompt cache. Not yet: multi-token prediction
-> drafting, images, decoding several sessions in one pass, GGUF files. See
+> **Status:** 0.2.0 (not yet released) builds against Gufo 0.43.0 (extension
+> API 0.3). The model runs through `gufo serve llm`: chat with reasoning,
+> images, tool calls, structured output and Gufo's prompt cache. Not yet:
+> multi-token prediction drafting, decoding several sessions in one pass,
+> GGUF files. See
 > [quality](docs/models/mistral-5-nano/QUALITY.md),
 > [benchmarks](docs/models/mistral-5-nano/BENCHMARKS.md) and the known limits
 > below.
@@ -14,7 +15,7 @@ A Gufo source extension for Mistral 5 Nano Preview (`mistralai/NemoChonk-Nano-95
 | | |
 | --- | --- |
 | Extension | `mistral5` |
-| Provider | `mistral5-nano` (`text_generation`) |
+| Provider | `mistral5-nano` (`text_generation`, text and image input) |
 | Model ID | `mistral-5-nano` |
 | Weights | Mistral's checkpoint as published: `params.json`, `tekken.json`, `consolidated-*.safetensors` (MXFP4 routed experts, FP8-grid BF16 projections with block scales) |
 
@@ -34,7 +35,9 @@ Gufo can also build the extension in: see [Build and test](#build-and-test).
 (`models.lock.json`); `--model` also takes a checkpoint directory. The server
 names the model `mistral-5-nano` (unless `--served-model-name` sets another
 name). The context defaults to 131,072 tokens. With four
-sessions of 32,768 tokens, the server holds about 59 GiB of GPU memory.
+sessions of 32,768 tokens, the server holds about 59 GiB of GPU memory for
+the text model; the vision encoder adds 3.7 GiB (`--no-vision` leaves it
+out).
 
 On Strix Halo, a release build decodes 22.6 tokens per second (20.7 behind
 131,072 cached tokens) and reads a 2,048-token prompt at 1,316 tokens per
@@ -44,6 +47,34 @@ turn. Details are in
 [BENCHMARKS.md](docs/models/mistral-5-nano/BENCHMARKS.md); numerical checks
 against the reference and Gufo's functional suites are in
 [QUALITY.md](docs/models/mistral-5-nano/QUALITY.md).
+
+## Images
+
+Requests may carry images (Chat Completions, Responses, Messages; PNG, JPEG
+and WebP as Gufo decodes them). The vision encoder is part of Mistral's
+checkpoint and loads with the model; `--no-vision` leaves it out, and
+requests with images are then refused. `--mmproj` is not needed; it is
+accepted only when it names the model itself.
+
+- Size: as mistral-common prepares images, an image is scaled down to fit
+  1540×1540 pixels and covered by cells of 28×28 pixels. Each cell is one
+  token, each row of cells ends with a break token: a 1540×1540 image takes
+  3,080 prompt tokens, a 1024×768 image 1,064. `detail: low` fits the image
+  into 512 pixels instead (at most 19×19 cells), a Gufo extension of the
+  format.
+- Encoding time on Strix Halo: 0.16 s for 448×448, 0.88 s for 1024×768,
+  3.4 s for 1540×1540. An image is encoded when prefill reaches it; other
+  sessions decode in between, about every 250 ms.
+- Transparent PNGs are composited onto white, as mistral-common does. Unlike
+  mistral-common (and vLLM), the EXIF orientation is applied, so a rotated
+  photo is seen as a viewer shows it.
+- The prompt cache keys images by their pixels and position, so a
+  conversation with images continues from the cache like a text one.
+
+The image path follows
+[spec/vision.md](docs/models/mistral-5-nano/spec/vision.md); its checks
+against the reference are in
+[QUALITY.md](docs/models/mistral-5-nano/QUALITY.md#images).
 
 ## Model
 
@@ -99,7 +130,12 @@ mistral-common.
 - Tool arguments are JSON. Gufo's grammar admits their members only in the
   schema's order, so an optional member the model writes out of that order
   is lost.
-- Not yet supported: multi-token prediction drafting, image input, GGUF files.
+- An image's encoding gives other sessions a turn only between its 30
+  layers: beside a 1540×1540 image they wait up to about 0.25 s between
+  tokens.
+- WebP images lose their transparency (Gufo's decoder drops it), and JPEG
+  pixels can differ slightly from Pillow's decoder.
+- Not yet supported: multi-token prediction drafting, GGUF files.
 - The checkpoint is Mistral's preview release.
 
 ## Build and test
@@ -110,18 +146,27 @@ Build it with Gufo like any source extension:
 cmake --preset gpu-test -B build/mistral5 -DGUFO_EXTENSION_DIRS=/absolute/path/to/mistral5
 cmake --build build/mistral5 --target gufo mistral5_config_test mistral5_probe_test \
   mistral5_tekken_test mistral5_chat_template_test mistral5_checkpoint_test \
-  mistral5_tool_calls_test mistral5_forward_test mistral5_products_test
+  mistral5_tool_calls_test mistral5_forward_test mistral5_products_test \
+  mistral5_vision_test mistral5_vision_encoder_test
 GUFO_MISTRAL5_MODEL=/models/mistral-5-nano ctest --test-dir build/mistral5 -R '^mistral5\.'
 ```
 
-All 11 tests pass. Tests labeled `external-model` skip (exit 77) without `GUFO_MISTRAL5_MODEL`.
+All 14 tests pass. Tests labeled `external-model` skip (exit 77) without `GUFO_MISTRAL5_MODEL`.
 The fixtures in `tests/fixtures/` are written by the scripts in
 `tools/reference/`: the tokenizer and chat fixtures with mistral-common
 2.0.0rc1 (and `opencv-python-headless` for images), the MXFP8 digests and
 the forward fixture with PyTorch from the checkpoint.
 `tools/reference/forward.py` is the CPU reference for the whole model
 ([QUALITY.md](docs/models/mistral-5-nano/QUALITY.md) shows how to compare
-with it).
+with it). `tools/reference/vision.py` is the CPU reference for image input:
+preprocessing, vision encoder and projector, as
+[spec/vision.md](docs/models/mistral-5-nano/spec/vision.md) describes them.
+Its fixture `vision_golden.json` drives `mistral5.vision_preprocess` (the
+C++ preprocessing, bit-identical) and `mistral5.vision` (the GPU encoder,
+within the reference's BF16 error); `mistral5.vision_prompt` checks the
+images of a chat prompt (placeholders, cache identities, realignment);
+`mistral5_vision_encoder_test probe` times the encoder on generated images
+or files.
 
 ## Tokenizer and chat format
 
@@ -144,6 +189,8 @@ or its tool grammars differ from the reference (tool schema numbers,
 
 ## Release history
 
+- 0.2.0 (not yet released): image input with Mistral's vision encoder on
+  the GPU, loaded by default (`--no-vision` leaves it out).
 - 0.1.0 (2026-12-18): first release. Text generation with reasoning, tool
   calls, structured output and the prompt cache on Mistral's checkpoint.
 

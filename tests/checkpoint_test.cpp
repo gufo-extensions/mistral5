@@ -184,6 +184,20 @@ int TestCheckpoint(const std::string& model) {
         "block counts");
   Check(weights->mtp.has_value() && weights->mtp->moe.experts.size() == 512,
         "MTP module");
+  const auto vision = m5::BindVision(*source, *config, &error);
+  Check(vision.has_value(), "vision: " + error);
+  Check(vision->layers.size() == 30, "vision layers");
+  std::size_t vision_tensors = 0;
+  for (const m5::TensorRef* tensor : source->Tensors()) {
+    const std::string& name = tensor->name;
+    vision_tensors += name.starts_with("vision_encoder.") ||
+                      name.starts_with("vision_language_adapter.") ||
+                      name.starts_with("patch_merger.") ||
+                      name.starts_with("pre_mm_projector_norm.");
+  }
+  Check(vision_tensors == 2 + 30 * 9 + 4, "the checkpoint holds " +
+                                              std::to_string(vision_tensors) +
+                                              " vision tensors, 276 bound");
 
   // Every block scale in the checkpoint is a positive power of two.
   std::size_t scale_tensors = 0;

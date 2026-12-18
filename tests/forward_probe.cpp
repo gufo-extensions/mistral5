@@ -1,7 +1,7 @@
 // Compares the HIP trunk with the CPU reference (tools/reference/forward.py):
 //
 //   mistral5_forward_probe MODEL_DIR REFERENCE.safetensors [--steps N]
-//                          [--dump TRACE.safetensors]
+//                          [--dump TRACE.safetensors] [--image FILE ...]
 //
 // REFERENCE is a `forward.py --save` file: the prompt and greedy ids, the
 // logits of every pass and the wide-residual streams after every block at
@@ -12,6 +12,13 @@
 // streams after every block at every position ([tokens][blocks][3][hidden],
 // F32) for `forward.py --check-blocks`, which runs each block of the
 // reference on the trunk's own inputs.
+//
+// A reference with images (`forward.py --image`) holds their embedding rows
+// (`image_rows`, BF16). The probe places those rows at the prompt's [IMG]
+// tokens, or, with `--image` (the same files, in order), the rows of the GPU
+// encoder, which it compares with the reference's first.
+
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <chrono>
@@ -29,6 +36,9 @@
 #include <vector>
 
 #include "engine.hpp"
+#include "vision_encoder.hpp"
+#include "vision_image.hpp"
+#include "vision_prompt.hpp"
 
 namespace m5 = gufo::models::mistral5;
 
@@ -73,6 +83,33 @@ Diff Compare(std::span<const float> a, std::span<const float> b) {
   return d;
 }
 
+float Bf16ToFloat(std::uint16_t v) {
+  const std::uint32_t bits = std::uint32_t{v} << 16;
+  float f = 0.0F;
+  std::memcpy(&f, &bits, 4);
+  return f;
+}
+
+std::vector<std::uint8_t> ReadFile(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  return {std::istreambuf_iterator<char>(in), {}};
+}
+
+/// Device memory freed at scope exit.
+struct DeviceBuffer {
+  std::uint16_t* data{nullptr};
+  explicit DeviceBuffer(std::size_t values) {
+    if (hipMalloc(reinterpret_cast<void**>(&data), values * 2) != hipSuccess)
+      data = nullptr;
+  }
+  ~DeviceBuffer() {
+    if (data != nullptr)
+      static_cast<void>(hipFree(data));
+  }
+  DeviceBuffer(const DeviceBuffer&) = delete;
+  DeviceBuffer& operator=(const DeviceBuffer&) = delete;
+};
+
 bool WriteTrace(const std::string& path, std::span<const float> streams,
                 std::span<const std::int32_t> prompt, std::size_t blocks,
                 std::size_t hidden) {
@@ -110,12 +147,15 @@ int main(int argc, char** argv) {
   const std::string ref_path = argv[2];
   std::size_t steps = static_cast<std::size_t>(-1);
   std::string dump;
+  std::vector<std::string> images;
   for (int i = 3; i + 1 < argc; i += 2) {
     const std::string flag = argv[i];
     if (flag == "--steps") {
       steps = std::stoul(argv[i + 1]);
     } else if (flag == "--dump") {
       dump = argv[i + 1];
+    } else if (flag == "--image") {
+      images.emplace_back(argv[i + 1]);
     } else {
       std::cerr << "unknown option " << flag << "\n";
       return 2;
@@ -152,8 +192,14 @@ int main(int argc, char** argv) {
   const std::size_t vocab = ref["logits"].shape[1];
   const std::size_t passes = ref["logits"].shape[0];
 
+  const bool with_images = ref.contains("image_rows");
+  if (!images.empty() && !with_images) {
+    std::cerr << "--image needs a reference with image_rows\n";
+    return 2;
+  }
   const auto t0 = std::chrono::steady_clock::now();
-  auto model = m5::Model::Load(model_dir, {.max_context = 8192}, &error);
+  auto model = m5::Model::Load(
+      model_dir, {.max_context = 8192, .vision = !images.empty()}, &error);
   if (!model) {
     std::cerr << "load failed: " << error << "\n";
     return 1;
@@ -172,6 +218,113 @@ int main(int argc, char** argv) {
     return 1;
   }
 
+  // The image rows: the reference's, or the GPU encoder's (compared with the
+  // reference's), at the prompt's [IMG] tokens in order.
+  std::vector<m5::InputRows> inputs;
+  std::unique_ptr<DeviceBuffer> rows;
+  if (with_images) {
+    const m5::Config& c = model->config();
+    const std::size_t hidden = c.hidden_size;
+    const auto& want_shape = ref["image_rows"].shape;
+    const auto want = Values<std::uint16_t>(ref["image_rows"]);
+    const std::size_t count = want_shape[0];
+    if (want_shape.size() != 2 || want_shape[1] != hidden) {
+      std::cerr << "image_rows must be [rows][" << hidden << "]\n";
+      return 2;
+    }
+    rows = std::make_unique<DeviceBuffer>(count * hidden);
+    if (rows->data == nullptr) {
+      std::cerr << "cannot allocate the image rows\n";
+      return 1;
+    }
+    if (images.empty()) {
+      if (hipMemcpy(rows->data, want.data(), want.size() * 2,
+                    hipMemcpyHostToDevice) != hipSuccess) {
+        std::cerr << "cannot upload the image rows\n";
+        return 1;
+      }
+      std::cout << "image rows: the reference's (" << count << ")\n";
+    } else {
+      const m5::VisionConfig& vc = *c.vision;
+      const m5::ImageTokenConfig tokens = m5::ImageTokensOf(vc);
+      const int side = static_cast<int>(vc.image_size / vc.patch_size);
+      auto encoder =
+          m5::VisionEncoder::Create(*model->vision(), side * side, &error);
+      if (!encoder) {
+        std::cerr << "encoder: " << error << "\n";
+        return 1;
+      }
+      std::size_t at = 0;
+      for (const std::string& file : images) {
+        const m5::PreparedImage prepared =
+            m5::PrepareImage(m5::DecodeModelImage(ReadFile(file)), tokens);
+        const std::uint32_t pr = prepared.PatchRows(vc.patch_size);
+        const std::uint32_t pc = prepared.PatchColumns(vc.patch_size);
+        std::vector<std::uint16_t> patches(std::size_t{pr} * pc *
+                                           m5::kPatchRowPitch);
+        m5::PackPatches(prepared, vc.patch_size, m5::kPatchRowPitch, patches);
+        const std::size_t n =
+            std::size_t{prepared.grid.rows} * prepared.grid.columns;
+        if (at + n > count) {
+          std::cerr << file << ": more image rows than the reference's\n";
+          return 1;
+        }
+        if (!encoder->Encode(patches, static_cast<int>(pr),
+                             static_cast<int>(pc), rows->data + at * hidden,
+                             &error) ||
+            hipStreamSynchronize(encoder->stream()) != hipSuccess) {
+          std::cerr << file << ": " << error << "\n";
+          return 1;
+        }
+        at += n;
+      }
+      if (at != count) {
+        std::cerr << "the images give " << at << " rows, the reference "
+                  << count << "\n";
+        return 1;
+      }
+      std::vector<std::uint16_t> got(want.size());
+      if (hipMemcpy(got.data(), rows->data, got.size() * 2,
+                    hipMemcpyDeviceToHost) != hipSuccess) {
+        std::cerr << "cannot read the image rows\n";
+        return 1;
+      }
+      std::vector<float> a(got.size());
+      std::vector<float> b(want.size());
+      for (std::size_t i = 0; i < got.size(); ++i) {
+        a[i] = Bf16ToFloat(got[i]);
+        b[i] = Bf16ToFloat(want[i]);
+      }
+      const auto d = Compare(a, b);
+      std::printf(
+          "image rows: the GPU encoder's (%zu), rel %.2e  max %.3g "
+          "against the reference's\n",
+          count, d.rel, d.max_abs);
+    }
+    // Runs of [IMG] take consecutive rows.
+    const auto img = static_cast<std::int32_t>(c.vision->image_token_id);
+    std::size_t next = 0;
+    for (std::size_t i = 0; i < prompt.size();) {
+      if (prompt[i] != img) {
+        ++i;
+        continue;
+      }
+      std::size_t end = i;
+      while (end < prompt.size() && prompt[end] == img)
+        ++end;
+      inputs.push_back({.position = static_cast<std::uint32_t>(i),
+                        .count = static_cast<std::uint32_t>(end - i),
+                        .rows = rows->data + next * hidden});
+      next += end - i;
+      i = end;
+    }
+    if (next != count) {
+      std::cerr << "the prompt has " << next << " [IMG] tokens, the reference "
+                << count << " rows\n";
+      return 1;
+    }
+  }
+
   // Without --dump only the last prompt token is traced; it then runs in a
   // pass of its own, which must not change its result.
   std::vector<float> logits(vocab);
@@ -179,12 +332,12 @@ int main(int argc, char** argv) {
   const std::span<const std::int32_t> head(prompt.data(),
                                            prompt.size() - traced);
   auto t1 = std::chrono::steady_clock::now();
-  if (!session->Append(head, {}, &error)) {
+  if (!session->Append(head, {}, inputs, &error)) {
     std::cerr << "prompt failed: " << error << "\n";
     return 1;
   }
   session->SetTrace(true);
-  if (!session->Append(std::span(prompt).subspan(head.size()), logits,
+  if (!session->Append(std::span(prompt).subspan(head.size()), logits, inputs,
                        &error)) {
     std::cerr << "prompt failed: " << error << "\n";
     return 1;

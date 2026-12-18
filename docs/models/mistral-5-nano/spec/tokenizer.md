@@ -473,7 +473,7 @@ The pixels go to the encoder resized to `(wt·28, ht·28)`:
 - `cv2.resize(float32, INTER_AREA)`;
 - normalised with the CLIP mean and std (image.py:117-118, :223-243).
 
-That belongs to the vision spec. Here only the token layout matters.
+vision.md 3 specifies these steps exactly. This section needs only the token layout.
 
 ### 3.7 Emulating Python `json.dumps(obj, ensure_ascii=False)`
 

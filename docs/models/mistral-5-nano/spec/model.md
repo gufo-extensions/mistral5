@@ -3,7 +3,7 @@
 Scope: everything in the text forward pass except the internals of the two
 mixers. For the GDP mixer (`layers.N.attention.*` with decay, convs, `w_beta`)
 and for the sparse attention with its indexer, only the interface is given
-(section 2.5). The vision tower is out of scope.
+(section 2.5). The vision tower is specified in vision.md.
 
 Which code is authoritative: the consolidated (Mistral-format) checkpoint
 loads through **`MistralLarge5ForCausalLM`**. `_remap_mistral_large5_args`
@@ -139,8 +139,8 @@ logits = h_out · outputᵀ   (FP32 result)              # [T,262144]
 
 Sources:
 - Embedding and stream repeat: ML5/model.py:790-798. `wide_embedding: false`
-  means all three streams start equal. Image embeddings would replace rows of
-  `E` before the repeat.
+  means all three streams start equal. Image embeddings replace rows of
+  `E` before the repeat (vision.md 6).
 - Final readout and norm: ML5/model.py:762-768 (the last block's
   `next_wide_reads`) and ML5/model.py:827-831.
 - Head: ML5/model.py:1059-1070 and 1162-1163.
@@ -331,6 +331,16 @@ Two numerical variants:
 The difference between A and B is one extra BF16 rounding before the weight
 multiply.
 
+`RMSNorm` dispatches through vLLM's IR op priority
+(`git:vllm/config/kernel.py`, `git:vllm/platforms/cuda.py`
+`get_default_ir_op_priority`). With Inductor compilation (the serve
+default), the priority is `["native"]`, i.e. the IR reference above. With
+`enforce_eager` it is `["vllm_c", "native"]`. vLLM's C kernel
+(`csrc/layernorm_kernels.cu`) computes `bf16(x·rsqrtf(Σx²/n + eps)·w)` with
+one rounding, which is variant A's formula. Under Inductor the native op is
+fused with its neighbours. Whether the fused kernel keeps the intermediate
+BF16 rounding has not been checked (spec/vision.md 11).
+
 ## 5. Dense FFN (blocks 0, 1, 38, 39) and the shared expert
 
 `ClampedReLU2FeedForward` (ML5/mlp.py:72-109) has no gate and no `w3`:
@@ -465,7 +475,7 @@ A re-implementation cannot be bit-exact to all of these. Recommended:
 CFG:500-505 ("Consolidated ML5 checkpoints store BF16 weights alongside FP32
 scales and router biases") forces dtype BF16. The checkpoint also holds vision
 tensors (`vision_encoder.*`, `patch_merger`, `pre_mm_projector_norm`,
-`vision_language_adapter`, all BF16), which are out of scope.
+`vision_language_adapter`, all BF16), which vision.md describes.
 
 ### 7.2 MXFP8 trunk linears (ML5/model.py:133-207)
 

@@ -58,7 +58,8 @@ double PassCost(const Block& block, std::uint32_t position, std::size_t n) {
 Model::~Model() = default;
 
 std::size_t Model::ResidentBytes() const noexcept {
-  return device_ ? device_->ResidentBytes() : 0;
+  return (device_ ? device_->ResidentBytes() : 0) +
+         (vision_ ? vision_->ResidentBytes() : 0);
 }
 
 std::shared_ptr<Model> Model::Load(const std::string& model_root,
@@ -95,6 +96,14 @@ std::shared_ptr<Model> Model::Load(const std::string& model_root,
   m->device_ = rocm::DeviceModel::Upload(*weights, *m->source_, c, error);
   if (!m->device_)
     return nullptr;
+  if (options.vision) {
+    const auto vision = BindVision(*m->source_, c, error);
+    if (!vision)
+      return nullptr;
+    m->vision_ = rocm::DeviceVision::Upload(*vision, *m->source_, c, error);
+    if (!m->vision_)
+      return nullptr;
+  }
   m->source_->ReleasePages();
   return m;
 }
@@ -462,7 +471,8 @@ std::vector<float> Session::ReadTrace() const {
 }
 
 bool Session::Append(std::span<const std::int32_t> tokens,
-                     std::span<float> logits, std::string* error) {
+                     std::span<float> logits, std::span<const InputRows> inputs,
+                     std::string* error) {
   const Config& c = model_->config_;
   if (!logits.empty() && logits.size() != c.vocab_size)
     return SetError(error, "logits must hold one vocabulary row");
@@ -481,14 +491,30 @@ bool Session::Append(std::span<const std::int32_t> tokens,
                         position_ + static_cast<std::uint32_t>(tokens.size()));
   // Traces keep the decode passes' layout (kMaxPassTokens rows per block).
   const std::size_t pass = trace_ ? kMaxPassTokens : kMaxPrefillPassTokens;
+  std::vector<InputRows> pass_inputs;
   for (std::size_t i = 0; i < tokens.size(); i += pass) {
     const std::size_t n = std::min(pass, tokens.size() - i);
+    // The inputs' parts within this pass, as rows of the pass.
+    const std::size_t first = position_;  // RunPass advances it
+    pass_inputs.clear();
+    for (const InputRows& in : inputs) {
+      const std::size_t lo = std::max<std::size_t>(first, in.position);
+      const std::size_t hi =
+          std::min<std::size_t>(first + n, std::size_t{in.position} + in.count);
+      if (lo >= hi)
+        continue;
+      pass_inputs.push_back(
+          {.position = static_cast<std::uint32_t>(lo - first),
+           .count = static_cast<std::uint32_t>(hi - lo),
+           .rows = in.rows + (lo - in.position) * c.hidden_size});
+    }
     // The last pass leaves the frontier's logits on the device. After a
     // failure, or an exception from the yield, some blocks or passes may
     // have run: the state no longer matches a position.
     bool ran = false;
     try {
-      ran = RunPass(tokens.subspan(i, n), i + n == tokens.size(), error);
+      ran = RunPass(tokens.subspan(i, n), pass_inputs, i + n == tokens.size(),
+                    error);
     } catch (...) {
       coherent_ = false;
       throw;
@@ -505,7 +531,8 @@ bool Session::Append(std::span<const std::int32_t> tokens,
   return true;
 }
 
-bool Session::RunPass(std::span<const std::int32_t> tokens, bool want_logits,
+bool Session::RunPass(std::span<const std::int32_t> tokens,
+                      std::span<const InputRows> inputs, bool want_logits,
                       std::string* error) {
   State& st = *state_;
   const rocm::DeviceModel& dm = *model_->device_;
@@ -539,6 +566,10 @@ bool Session::RunPass(std::span<const std::int32_t> tokens, bool want_logits,
   };
 
   check(rocm::EmbedStreams(dm.embeddings(), st.tokens, st.streams, t, s));
+  for (const InputRows& in : inputs)
+    check(rocm::ReplaceStreamRows(
+        in.rows, st.streams + static_cast<std::size_t>(in.position) * 3 * h,
+        static_cast<int>(in.count), h, s));
   const std::vector<bool> yield_after = YieldPoints(tokens.size());
   std::size_t gdp_index = 0;
   std::size_t attn_index = 0;

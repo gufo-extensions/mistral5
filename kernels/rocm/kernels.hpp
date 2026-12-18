@@ -61,6 +61,11 @@ constexpr int AttentionChunks(int top_k) {
 hipError_t EmbedStreams(const Bf16Matrix& table, const std::int32_t* tokens,
                         std::uint16_t* streams, int rows, hipStream_t stream);
 
+/// streams[t][s] = rows[t] for the three streams, t < count: input rows
+/// (image embeddings) in place of token embeddings.
+hipError_t ReplaceStreamRows(const std::uint16_t* rows, std::uint16_t* streams,
+                             int count, int hidden, hipStream_t stream);
+
 /// out[t] = RMSNorm(bf16(sum_s read[s] streams[t][s]), weight), variant A:
 /// one BF16 rounding after the weight (spec model.md 3.1, 4).
 hipError_t ReadNorm(const std::uint16_t* streams, const ConnectionFactors& f,

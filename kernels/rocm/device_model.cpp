@@ -13,6 +13,7 @@
 
 #include "kernels/rocm/gemm.hpp"
 #include "quant.hpp"
+#include "vision_image.hpp"
 
 namespace gufo::models::mistral5::rocm {
 
@@ -21,6 +22,9 @@ namespace gufo::models::mistral5::rocm {
 struct Uploader {
   const Config& config;
   DeviceModel* model{nullptr};
+  /// Where allocations and their bytes are recorded (the uploaded object's).
+  std::vector<void*>* allocations{nullptr};
+  std::size_t* resident{nullptr};
   bool measure{true};
   std::size_t total{0};
   const hip::WeightAllocator* allocator{nullptr};
@@ -57,8 +61,8 @@ struct Uploader {
       error = "device allocation failed for " + what;
       return nullptr;
     }
-    model->allocations_.push_back(p);
-    model->bytes_ += bytes;
+    allocations->push_back(p);
+    *resident += bytes;
     return p;
   }
 
@@ -424,6 +428,75 @@ struct Uploader {
   }
 };
 
+struct VisionUploader {
+  Uploader& up;
+
+  /// The patch convolution [hidden][3][p][p] as a [hidden][640] product
+  /// matrix, zero beyond the 588 stored columns.
+  Bf16Matrix Patch(const TensorRef* t) {
+    Bf16Matrix m;
+    const auto rows = static_cast<int>(t->shape[0]);
+    const auto values = static_cast<std::size_t>(t->Elements() / t->shape[0]);
+    if (values != kVisionPatchValues) {
+      up.error = t->name + " does not hold 3 x 14 x 14 values per row";
+      return m;
+    }
+    m.rows = rows;
+    m.cols = kVisionPatchColumns;
+    const auto pitch =
+        static_cast<std::size_t>(ProductPitch(kVisionPatchColumns * 2));
+    m.pitch = static_cast<int>(pitch / 2);
+    auto* dst = static_cast<std::uint8_t*>(
+        up.Allocate(static_cast<std::size_t>(rows) * pitch, t->name));
+    m.data = reinterpret_cast<const std::uint16_t*>(dst);
+    if (up.measure || !up.ok())
+      return m;
+    std::vector<std::uint8_t> host(static_cast<std::size_t>(rows) * pitch, 0);
+    for (int r = 0; r < rows; ++r)
+      std::memcpy(host.data() + r * pitch, t->data + r * values * 2,
+                  values * 2);
+    up.CopyHost(host.data(), host.size(), dst, t->name);
+    return m;
+  }
+
+  const float* HostFloats(const std::vector<float>& values,
+                          const std::string& what) {
+    void* dst = up.Allocate(values.size() * sizeof(float), what);
+    up.CopyHost(values.data(), values.size() * sizeof(float), dst, what);
+    return static_cast<const float*>(dst);
+  }
+
+  void Vision(DeviceVision* v, const VisionWeights& w) {
+    const VisionConfig& c = *up.config.vision;
+    v->config_ = c;
+    v->model_hidden_ = static_cast<int>(up.config.hidden_size);
+    v->patch_ = Patch(w.patch_conv);
+    v->ln_pre_ = up.Floats({w.ln_pre});
+    v->layers_.clear();
+    v->layers_.resize(w.layers.size());
+    for (std::size_t i = 0; i < w.layers.size() && up.ok(); ++i) {
+      const VisionLayerWeights& l = w.layers[i];
+      DeviceVisionLayer& d = v->layers_[i];
+      d.attention_norm = up.Floats({l.attention_norm});
+      d.qkv = up.Bf16({l.wq, l.wk, l.wv});
+      d.wo = up.Bf16({l.wo});
+      d.ffn_norm = up.Floats({l.ffn_norm});
+      d.w13 = up.Bf16({l.w1, l.w3});
+      d.w2 = up.Bf16({l.w2});
+    }
+    v->pre_mm_norm_ = up.Floats({w.pre_mm_norm});
+    v->merge_ = up.Bf16({w.merging_layer});
+    v->w_in_ = up.Bf16({w.w_in});
+    v->w_out_ = up.Bf16({w.w_out});
+    std::vector<float> rows;
+    std::vector<float> cols;
+    VisionRopeTable(c.hidden_size / c.num_heads, c.image_size / c.patch_size,
+                    c.rope_theta, &rows, &cols);
+    v->rope_rows_ = HostFloats(rows, "vision RoPE rows");
+    v->rope_cols_ = HostFloats(cols, "vision RoPE columns");
+  }
+};
+
 DeviceModel::~DeviceModel() {
   for (void* p : allocations_)
     static_cast<void>(hipFree(p));
@@ -441,7 +514,10 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     return fail("MXFP8 linears need blocks of 32");
 
   std::unique_ptr<DeviceModel> model(new DeviceModel());
-  Uploader measure{.config = config, .model = model.get()};
+  Uploader measure{.config = config,
+                   .model = model.get(),
+                   .allocations = &model->allocations_,
+                   .resident = &model->bytes_};
   measure.Model(weights);
   if (!measure.ok())
     return fail(measure.error);
@@ -455,6 +531,8 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   const hip::WeightAllocator allocator(measure.total);
   Uploader upload{.config = config,
                   .model = model.get(),
+                  .allocations = &model->allocations_,
+                  .resident = &model->bytes_,
                   .measure = false,
                   .allocator = &allocator,
                   .stager = stager.get()};
@@ -467,6 +545,60 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   if (!finished)
     return fail(finish_error.empty() ? "weight upload failed" : finish_error);
   return model;
+}
+
+DeviceVision::~DeviceVision() {
+  for (void* p : allocations_)
+    static_cast<void>(hipFree(p));
+}
+
+std::unique_ptr<DeviceVision> DeviceVision::Upload(const VisionWeights& weights,
+                                                   const WeightSource& source,
+                                                   const Config& config,
+                                                   std::string* error) {
+  auto fail = [&](std::string message) -> std::unique_ptr<DeviceVision> {
+    if (error != nullptr)
+      *error = std::move(message);
+    return nullptr;
+  };
+  if (!config.vision)
+    return fail("the model has no vision encoder");
+  const VisionConfig& c = *config.vision;
+  if (c.num_heads == 0 || c.hidden_size / c.num_heads != 128 ||
+      c.patch_size != 14 || c.spatial_merge_size != 2 ||
+      c.image_size % c.patch_size != 0)
+    return fail("the vision kernels need head dim 128, patch 14, merge 2");
+
+  std::unique_ptr<DeviceVision> vision(new DeviceVision());
+  Uploader measure{.config = config,
+                   .allocations = &vision->allocations_,
+                   .resident = &vision->bytes_};
+  VisionUploader{measure}.Vision(vision.get(), weights);
+  if (!measure.ok())
+    return fail(measure.error);
+
+  std::string stager_error;
+  auto stager =
+      hip::WeightUpload::Create(source.UploadRegions(), &stager_error);
+  if (!stager)
+    return fail(stager_error.empty() ? "weight upload setup failed"
+                                     : stager_error);
+  const hip::WeightAllocator allocator(measure.total);
+  Uploader upload{.config = config,
+                  .allocations = &vision->allocations_,
+                  .resident = &vision->bytes_,
+                  .measure = false,
+                  .allocator = &allocator,
+                  .stager = stager.get()};
+  VisionUploader{upload}.Vision(vision.get(), weights);
+  upload.SpreadBounced();
+  std::string finish_error;
+  const bool finished = stager->Finish(&finish_error);
+  if (!upload.ok())
+    return fail(upload.error);
+  if (!finished)
+    return fail(finish_error.empty() ? "weight upload failed" : finish_error);
+  return vision;
 }
 
 }  // namespace gufo::models::mistral5::rocm

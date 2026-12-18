@@ -4,7 +4,7 @@ usage: forward.py MODEL_DIR (--tokens IDS | --chat TEXT | --chat-file PATH | --t
                              | --check-blocks TRACE.safetensors)
                   [--generate N] [--effort none|low|high|max] [--topk K]
                   [--fp32-streams] [--save OUT.safetensors] [--threads N]
-                  [--fixture OUT.json --fixture-name NAME]
+                  [--fixture OUT.json --fixture-name NAME] [--image SPEC ...]
 
 MODEL_DIR is the consolidated checkpoint (params.json, tekken.json,
 consolidated-*.safetensors). The pass follows docs/models/mistral-5-nano/spec
@@ -35,8 +35,9 @@ server. `--topk K` lowers the indexer's top-k (2048) so that short prompts
 exercise the selection; the model is not trained for it.
 
 `--save` writes the prompt and generated ids, the final logits of every pass's
-last position (FP32) and, for the prompt pass, the wide-residual streams after
-every block at the last prompt position.
+last position (FP32), for the prompt pass the wide-residual streams after
+every block at the last prompt position, and with `--image` the images'
+embedding rows (`image_rows`, BF16, in prompt order).
 
 `--fixture` adds the run as a case to a compact JSON fixture (prompt and
 greedy ids, the 16 best logits of every pass) for the GPU test
@@ -46,6 +47,13 @@ greedy ids, the 16 best logits of every pass) for the GPU test
 before it (`mistral5_forward_probe --dump TRACE`) and compares with that
 implementation's streams after it, so that each block's own error shows
 without what earlier blocks passed on.
+
+`--image SPEC` (repeatable, with `--chat`) puts images before the chat text
+of the user message, as data URLs through mistral-common's tokenizer. SPEC is
+a file or a generated image of `vision.py` (`gen:shapes:224x224`). The pixels
+of `vision.py`'s preprocessing are checked against the tokenizer's, and its
+embeddings replace the `[IMG]` rows of the embedding matrix before the
+streams are formed (spec/vision.md 6).
 
 Run with the workspace venv (CPU torch), niced:
 `python -I tools/reference/forward.py MODEL --chat "..." --generate 16`.
@@ -61,6 +69,8 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 from safetensors import safe_open
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # vision.py, inter_area.py
 
 BF16 = torch.bfloat16
 F32 = torch.float32
@@ -82,6 +92,7 @@ CO = GDP_HEADS * GDP_DV
 ATT_HEADS, ATT_DIM = 16, 256
 IDX_HEADS, IDX_DIM = 4, 128
 IDX_W_SCALE = (IDX_DIM * IDX_HEADS) ** -0.5
+IMG_ID = 10
 
 E2M1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
                      -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0], dtype=F32)
@@ -477,8 +488,12 @@ class Model:
             streams = write(streams, u, blk["ffn_conn"])
         return streams, ids_e
 
-    def forward(self, ids, keep_streams=False):
+    def forward(self, ids, keep_streams=False, image_rows=None):
         e = self.embeddings[torch.tensor(ids)]
+        if image_rows is not None:
+            at = torch.tensor(ids) == IMG_ID
+            assert int(at.sum()) == image_rows.shape[0], (int(at.sum()), image_rows.shape)
+            e[at] = image_rows.to(e.dtype)
         streams = e[:, None, :].expand(-1, 3, -1).to(self.stream_dtype).contiguous()
         trace = []
         routes = []
@@ -509,6 +524,8 @@ def add_fixture_case(args, ids, generated, all_logits):
         prompt = {"tokens": args.tokens}
     else:
         prompt = {"chat": args.chat, "effort": args.effort}
+        if args.image:
+            prompt["images"] = args.image
     passes = []
     for logits in all_logits:
         top = torch.topk(logits, 16)
@@ -554,6 +571,42 @@ def check_blocks(model, path):
         inputs = want.to(model.stream_dtype).contiguous()
 
 
+def image_data_url(spec):
+    """A data URL of SPEC: the file's own bytes, or a generated image as PNG."""
+    import base64
+    import io
+    if spec.startswith("gen:"):
+        from vision import generate
+        buf = io.BytesIO()
+        generate(spec).save(buf, format="PNG")
+        data, mime = buf.getvalue(), "image/png"
+    else:
+        path = Path(spec)
+        data = path.read_bytes()
+        mime = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}.get(
+            path.suffix.lower(), "image/png")
+    return f"data:{mime};base64," + base64.b64encode(data).decode()
+
+
+def image_rows(args):
+    """Embeddings of every image (spec/vision.md 3-5), checked against the
+    pixels mistral-common's tokenizer produced for the same request."""
+    import numpy as np
+    from vision import Vision, load_image, preprocess
+    vision = Vision(args.model)
+    rows = []
+    for spec, want in zip(args.image, args.tokenizer_images, strict=True):
+        pixels, wt, ht = preprocess(load_image(spec))
+        assert np.array_equal(np.asarray(want, dtype=np.float32).view(np.uint32), pixels.view(np.uint32)), spec
+        t0 = time.time()
+        with torch.no_grad():
+            _, e = vision(pixels)
+        print(f"image {spec}: {wt}x{ht} tokens, pixels as the tokenizer's, encoder {time.time() - t0:.1f} s",
+              flush=True)
+        rows.append(e)
+    return torch.cat(rows).to(BF16)
+
+
 def tokenize(args, root):
     from mistral_common.protocol.instruct.request import ChatCompletionRequest
     from mistral_common.protocol.instruct.validator import ValidationMode
@@ -563,11 +616,17 @@ def tokenize(args, root):
     if args.tokens:
         ids = [int(t) for t in args.tokens.split(",")]
     elif args.chat is not None:
-        request = {"messages": [{"role": "user", "content": args.chat}]}
+        content = args.chat
+        if args.image:
+            content = [{"type": "image_url", "image_url": {"url": image_data_url(spec)}} for spec in args.image]
+            content.append({"type": "text", "text": args.chat})
+        request = {"messages": [{"role": "user", "content": content}]}
         if args.effort != "none":
             request["reasoning_effort"] = args.effort
         req = ChatCompletionRequest.from_openai(**request)
-        ids = tok.encode_chat_completion(req).tokens
+        encoded = tok.encode_chat_completion(req)
+        ids = encoded.tokens
+        args.tokenizer_images = list(encoded.images)
     else:
         raw = tok.instruct_tokenizer.tokenizer
         ids = [raw.bos_id] + raw.encode(args.text, bos=False, eos=False)
@@ -591,7 +650,10 @@ def main():
     ap.add_argument("--fixture", type=Path)
     ap.add_argument("--fixture-name")
     ap.add_argument("--threads", type=int, default=16)
+    ap.add_argument("--image", action="append", metavar="SPEC")
     args = ap.parse_args()
+    if args.image and args.chat is None and args.chat_file is None:
+        ap.error("--image needs --chat or --chat-file")
     if args.chat_file:
         args.chat = args.chat_file.read_text()
     torch.set_num_threads(args.threads)
@@ -609,8 +671,9 @@ def main():
     model = Model(args.model, args.topk, args.fp32_streams)
     print(f"setup {time.time() - t0:.1f} s", flush=True)
 
+    rows = image_rows(args) if args.image else None
     t0 = time.time()
-    logits, h_out, trace, routes = model.forward(ids, keep_streams=args.save is not None)
+    logits, h_out, trace, routes = model.forward(ids, keep_streams=args.save is not None, image_rows=rows)
     print(f"prefill {time.time() - t0:.1f} s", flush=True)
     all_logits = [logits]
     generated = []
@@ -641,6 +704,8 @@ def main():
             "routes": torch.stack(routes).to(torch.int32).contiguous(),
             "h_out_last": h_out[-1].to(F32).contiguous(),
         }
+        if rows is not None:
+            tensors["image_rows"] = rows.contiguous()
         meta = {"generator": "tools/reference/forward.py", "torch": torch.__version__,
                 "topk": str(args.topk), "streams": "fp32" if args.fp32_streams else "bf16"}
         save_file(tensors, str(args.save), metadata=meta)

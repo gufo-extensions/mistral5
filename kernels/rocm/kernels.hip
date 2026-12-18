@@ -28,6 +28,20 @@ __global__ __launch_bounds__(kThreads) void EmbedStreamsKernel(
   }
 }
 
+__global__ __launch_bounds__(kThreads) void ReplaceStreamRowsKernel(
+    const std::uint16_t* __restrict__ rows, std::uint16_t* streams,
+    int hidden) {
+  const int t = blockIdx.x;
+  const std::uint16_t* row = rows + static_cast<std::size_t>(t) * hidden;
+  std::uint16_t* out = streams + static_cast<std::size_t>(t) * 3 * hidden;
+  for (int h = threadIdx.x; h < hidden; h += kThreads) {
+    const std::uint16_t v = row[h];
+    out[h] = v;
+    out[hidden + h] = v;
+    out[2 * hidden + h] = v;
+  }
+}
+
 __global__ __launch_bounds__(kThreads) void ReadNormKernel(
     const std::uint16_t* __restrict__ streams, ConnectionFactors f,
     const float* __restrict__ weight, std::uint16_t* out, int hidden,
@@ -878,6 +892,15 @@ hipError_t EmbedStreams(const Bf16Matrix& table, const std::int32_t* tokens,
                         std::uint16_t* streams, int rows, hipStream_t stream) {
   EmbedStreamsKernel<<<rows, kThreads, 0, stream>>>(table.data, tokens,
                                                     streams, table.cols);
+  return hipGetLastError();
+}
+
+hipError_t ReplaceStreamRows(const std::uint16_t* rows, std::uint16_t* streams,
+                             int count, int hidden, hipStream_t stream) {
+  if (count <= 0)
+    return hipSuccess;
+  ReplaceStreamRowsKernel<<<count, kThreads, 0, stream>>>(rows, streams,
+                                                          hidden);
   return hipGetLastError();
 }
 

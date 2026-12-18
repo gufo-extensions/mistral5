@@ -16,7 +16,8 @@ namespace gufo::models::mistral5 {
 
 namespace rocm {
 class DeviceModel;
-}
+class DeviceVision;
+}  // namespace rocm
 
 class ContinuationHooks;
 
@@ -53,6 +54,18 @@ struct ModelOptions {
   /// lower it so that short prompts exercise the selection (the model is
   /// not trained for other values).
   std::uint32_t index_top_k = 0;
+  /// Uploads the vision encoder and projector too (Model::vision()).
+  bool vision = false;
+};
+
+/// Device rows that replace the token embeddings of the `count` positions
+/// from `position` on: BF16 [count][hidden], contiguous (image embeddings,
+/// spec vision.md 6). They enter all three residual streams, as a token's
+/// embedding does.
+struct InputRows {
+  std::uint32_t position{0};
+  std::uint32_t count{0};
+  const std::uint16_t* rows{nullptr};
 };
 
 class Session;
@@ -77,6 +90,11 @@ public:
   [[nodiscard]] std::uint32_t MaxContext() const noexcept {
     return options_.max_context;
   }
+  /// The vision encoder and projector; null unless ModelOptions::vision.
+  [[nodiscard]] const rocm::DeviceVision* vision() const noexcept {
+    return vision_.get();
+  }
+  /// Device bytes of the weights, the vision tower's included.
   [[nodiscard]] std::size_t ResidentBytes() const noexcept;
   /// Device bytes a session of `max_context` tokens allocates.
   [[nodiscard]] std::size_t SessionBytes(std::uint32_t max_context) const;
@@ -89,6 +107,7 @@ private:
   Config config_;
   std::unique_ptr<WeightSource> source_;
   std::unique_ptr<rocm::DeviceModel> device_;
+  std::unique_ptr<rocm::DeviceVision> vision_;
 };
 
 /// One sequence: its position, GDP conv and recurrent states, attention
@@ -105,6 +124,14 @@ public:
   /// vocabulary row) also receives them.
   [[nodiscard]] bool Append(std::span<const std::int32_t> tokens,
                             std::span<float> logits,
+                            std::string* error = nullptr) {
+    return Append(tokens, logits, {}, error);
+  }
+  /// As above; positions of `inputs` (absolute, any order, possibly outside
+  /// the appended range) take their rows instead of the token embeddings.
+  [[nodiscard]] bool Append(std::span<const std::int32_t> tokens,
+                            std::span<float> logits,
+                            std::span<const InputRows> inputs,
                             std::string* error = nullptr);
   /// The frontier's logits, as the last Append (or a restore) left them.
   [[nodiscard]] bool ReadLogits(std::span<float> logits,
@@ -157,7 +184,8 @@ public:
 private:
   friend class Model;
   Session() = default;
-  bool RunPass(std::span<const std::int32_t> tokens, bool want_logits,
+  bool RunPass(std::span<const std::int32_t> tokens,
+               std::span<const InputRows> inputs, bool want_logits,
                std::string* error);
   /// Per block: whether a pass of `tokens` from the current position yields
   /// after it (SetPrefillYield); empty when it runs whole.

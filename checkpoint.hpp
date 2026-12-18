@@ -126,10 +126,41 @@ struct CheckpointWeights {
   std::optional<MtpWeights> mtp;
 };
 
+struct VisionLayerWeights {
+  const TensorRef* attention_norm{nullptr};  ///< [hidden]
+  const TensorRef* wq{nullptr};              ///< [hidden, hidden]
+  const TensorRef* wk{nullptr};
+  const TensorRef* wv{nullptr};
+  const TensorRef* wo{nullptr};
+  const TensorRef* ffn_norm{nullptr};  ///< [hidden]
+  const TensorRef* w1{nullptr};        ///< gate [intermediate, hidden]
+  const TensorRef* w3{nullptr};        ///< up [intermediate, hidden]
+  const TensorRef* w2{nullptr};        ///< [hidden, intermediate]
+};
+
+/// The Pixtral vision encoder and its projector (spec vision.md 2), all
+/// BF16.
+struct VisionWeights {
+  const TensorRef* patch_conv{nullptr};  ///< [hidden, 3, patch, patch]
+  const TensorRef* ln_pre{nullptr};      ///< [hidden]
+  std::vector<VisionLayerWeights> layers;
+  const TensorRef* pre_mm_norm{nullptr};    ///< [hidden]
+  const TensorRef* merging_layer{nullptr};  ///< [hidden, hidden * merge^2]
+  const TensorRef* w_in{nullptr};           ///< [model hidden, hidden]
+  const TensorRef* w_out{nullptr};          ///< [model hidden, model hidden]
+};
+
 /// Finds every trunk and MTP tensor `config` needs in `source`, checking
 /// type and shape. Vision tensors are not bound. Nullopt with `error`
 /// naming the first missing or mismatched tensor.
 [[nodiscard]] std::optional<CheckpointWeights> BindCheckpoint(
+    const WeightSource& source, const Config& config,
+    std::string* error = nullptr);
+
+/// Finds the vision tensors of `config.vision`, checking type and shape.
+/// Nullopt with `error` when the config has no vision encoder or a tensor
+/// is missing or mismatched.
+[[nodiscard]] std::optional<VisionWeights> BindVision(
     const WeightSource& source, const Config& config,
     std::string* error = nullptr);
 

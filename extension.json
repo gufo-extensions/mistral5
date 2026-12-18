@@ -17,7 +17,9 @@
     "mistral5_chat_template_test": { "requires": ["testing"], "role": "test" },
     "mistral5_checkpoint_test": { "requires": ["testing"], "role": "test" },
     "mistral5_tool_calls_test": { "requires": ["testing"], "role": "test" },
+    "mistral5_vision_test": { "requires": ["testing"], "role": "test" },
     "mistral5_forward_test": { "requires": ["hip", "testing"], "role": "test" },
+    "mistral5_vision_encoder_test": { "requires": ["hip", "testing"], "role": "test" },
     "mistral5_products_test": { "requires": ["hip", "testing"], "role": "test" },
     "mistral5_forward_probe": { "requires": ["hip", "testing"], "role": "test" }
   },
@@ -29,6 +31,15 @@
       "model_ids": ["mistral-5-nano"],
       "target": "gufo_mistral5_text",
       "entry": "mistral5_provider_register"
+    }
+  ],
+  "options": [
+    {
+      "name": "--no-vision",
+      "type": "boolean",
+      "commands": ["serve llm", "prompt", "chat", "bench"],
+      "providers": ["mistral5-nano"],
+      "help": "Leave out the vision encoder (3.2 GiB of weights, 0.6 GiB of scratch); requests with images are then refused"
     }
   ],
   "models": [

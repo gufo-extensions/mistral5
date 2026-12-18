@@ -11,6 +11,8 @@ gufo_extension_target(
     weights.cpp
     checkpoint.cpp
     tool_calls.cpp
+    vision_image.cpp
+    vision_prompt.cpp
     probe.cpp
     extension.cpp
   LINK_LIBRARIES
@@ -25,6 +27,9 @@ if(TARGET gufo_mistral5)
   if(ENGINE_ENABLE_HIP)
     target_compile_definitions(gufo_mistral5 PRIVATE ENGINE_ENABLE_HIP=1)
   endif()
+  # The image resize mirrors OpenCV's separate float products and sums; a
+  # build with -march=native must not fuse them.
+  target_compile_options(gufo_mistral5 PRIVATE -ffp-contract=off)
 endif()
 
 # Device side: the weight upload, the trunk kernels and the sessions.
@@ -33,6 +38,7 @@ gufo_extension_target(
   SOURCES
     kernels/rocm/device_model.cpp
     engine.cpp
+    vision_encoder.cpp
     continuation_layout.cpp
     continuation_adapter.cpp
   LINK_LIBRARIES
@@ -48,6 +54,7 @@ if(TARGET gufo_mistral5_hip)
     SOURCES
       kernels/rocm/gemm.hip
       kernels/rocm/kernels.hip
+      kernels/rocm/vision.hip
     # HIP's __fmul_rn and __fadd_rn are plain operators: without
     # -ffp-contract=off the compiler fuses them into FMAs where it likes, and
     # the roundings the kernels spell out (to mirror the reference) and the
@@ -188,6 +195,50 @@ gufo_extension_target(
 if(TARGET mistral5_tool_calls_test)
   add_test(NAME mistral5.tool_calls COMMAND mistral5_tool_calls_test)
   set_tests_properties(mistral5.tool_calls PROPERTIES LABELS "mistral5;cpu")
+endif()
+
+gufo_extension_target(
+  NAME mistral5_vision_test
+  SOURCES
+    tests/vision_test.cpp
+  LINK_LIBRARIES
+    gufo_mistral5
+    gufo_ext_runtime
+    ${_gufo_mistral5_test_libs}
+)
+if(TARGET mistral5_vision_test)
+  target_compile_definitions(mistral5_vision_test PRIVATE
+    GUFO_MISTRAL5_VISION_GOLDEN="${_gufo_mistral5_fixtures}/vision_golden.json")
+  add_test(NAME mistral5.vision_preprocess
+    COMMAND mistral5_vision_test preprocess)
+  set_tests_properties(mistral5.vision_preprocess PROPERTIES
+    LABELS "mistral5;cpu;vision")
+  add_test(NAME mistral5.vision_prompt COMMAND mistral5_vision_test prompt)
+  set_tests_properties(mistral5.vision_prompt PROPERTIES
+    LABELS "mistral5;cpu;vision;tokenizer;external-model"
+    SKIP_RETURN_CODE 77)
+endif()
+
+# The vision encoder against the CPU reference's fixture; `probe` times it
+# and compares with tools/reference/vision.py --save.
+gufo_extension_target(
+  NAME mistral5_vision_encoder_test
+  SOURCES
+    tests/vision_encoder_test.cpp
+  LINK_LIBRARIES
+    gufo_mistral5_hip
+    gufo_mistral5
+    gufo_ext_runtime
+    hip::host
+    ${_gufo_mistral5_test_libs}
+)
+if(TARGET mistral5_vision_encoder_test)
+  target_compile_definitions(mistral5_vision_encoder_test PRIVATE
+    GUFO_MISTRAL5_VISION_GOLDEN="${_gufo_mistral5_fixtures}/vision_golden.json")
+  add_test(NAME mistral5.vision COMMAND mistral5_vision_encoder_test fixture)
+  set_tests_properties(mistral5.vision PROPERTIES
+    LABELS "mistral5;hip;gpu;gfx1151;vision;external-model"
+    SKIP_RETURN_CODE 77)
 endif()
 
 # The trunk against the CPU reference's fixture and against itself.
