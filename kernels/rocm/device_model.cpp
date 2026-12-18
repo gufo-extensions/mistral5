@@ -283,6 +283,83 @@ struct Uploader {
     return true;
   }
 
+  /// A BF16 matrix as MXFP8 with block scales of its own: each block of 32
+  /// gets the smallest power of two that keeps its largest magnitude within
+  /// E4M3's 448 (the OCP MX rule, without clamping).
+  Mxfp8Matrix Mxfp8Copy(const TensorRef& t) {
+    Mxfp8Matrix m;
+    if (t.dtype != StoredType::kBF16 || t.shape.size() != 2 ||
+        t.shape[1] % 32 != 0) {
+      error = t.name + " cannot be quantized to MXFP8";
+      return m;
+    }
+    m.rows = static_cast<int>(t.shape[0]);
+    m.cols = static_cast<int>(t.shape[1]);
+    const auto rows = static_cast<std::size_t>(m.rows);
+    const auto cols = static_cast<std::size_t>(m.cols);
+    const std::size_t blocks = cols / 32;
+    const auto pitch = static_cast<std::size_t>(ProductPitch(m.cols));
+    m.pitch = static_cast<int>(pitch);
+    const std::string what = t.name + " (MXFP8 copy)";
+    auto* codes = static_cast<std::uint8_t*>(Allocate(rows * pitch, what));
+    auto* exps =
+        static_cast<std::uint8_t*>(Allocate(rows * blocks, what + " scales"));
+    m.codes = codes;
+    m.exponents = exps;
+    if (measure || !ok())
+      return m;
+    std::vector<std::uint8_t> host_codes(rows * pitch);
+    std::vector<std::uint8_t> host_exps(rows * blocks);
+    const std::size_t threads =
+        std::clamp<std::size_t>(std::thread::hardware_concurrency() / 2, 1, 16);
+    const std::size_t per = (rows + threads - 1) / threads;
+    std::vector<std::string> errors(threads);
+    std::vector<std::thread> pool;
+    for (std::size_t i = 0; i < threads; ++i) {
+      const std::size_t r0 = std::min(rows, i * per);
+      const std::size_t r1 = std::min(rows, r0 + per);
+      if (r0 == r1)
+        break;
+      pool.emplace_back([&, i, r0, r1] {
+        std::vector<float> scales(blocks);
+        for (std::size_t r = r0; r < r1 && errors[i].empty(); ++r) {
+          const std::byte* row = t.data + r * cols * 2;
+          for (std::size_t b = 0; b < blocks; ++b) {
+            float amax = 0.0F;
+            for (std::size_t c = b * 32; c < b * 32 + 32; ++c) {
+              std::uint16_t bits = 0;
+              std::memcpy(&bits, row + c * 2, 2);
+              amax = std::max(amax, std::fabs(FromBf16(bits)));
+            }
+            int e = 0;
+            if (amax > 0.0F)
+              std::frexp(amax, &e);  // amax < 2^e
+            // 2^(e - 9) keeps amax below 512; one more when above 448.
+            float scale = std::ldexp(1.0F, e - 9);
+            if (amax / scale > kE4m3Max)
+              scale *= 2.0F;
+            scales[b] = scale;
+          }
+          if (!QuantizeMxfp8Rows(row, scales.data(), 1, cols, 32,
+                                 host_codes.data() + r * pitch,
+                                 host_exps.data() + r * blocks, &errors[i]))
+            errors[i] = what + ": " + errors[i];
+        }
+      });
+    }
+    for (std::thread& th : pool)
+      th.join();
+    for (const std::string& e : errors) {
+      if (!e.empty()) {
+        error = e;
+        return m;
+      }
+    }
+    CopyHost(host_codes.data(), host_codes.size(), codes, what);
+    CopyHost(host_exps.data(), host_exps.size(), exps, what + " scales");
+    return m;
+  }
+
   Mxfp4Experts Experts(const std::vector<ExpertWeights>& experts, bool first,
                        const std::string& what) {
     Mxfp4Experts m;
@@ -390,7 +467,21 @@ struct Uploader {
     return g;
   }
 
-  void Model(const CheckpointWeights& w) {
+  void Mtp(const MtpWeights& w, const TensorRef& output) {
+    DeviceMtp& m = model->mtp_.emplace();
+    m.draft_head = Mxfp8Copy(output);
+    m.linear = Mxfp8({&w.linear});
+    m.norm_e = Floats({w.norm_e});
+    m.norm_h = Floats({w.norm_h});
+    m.norm = Floats({w.norm});
+    m.attention_norm = Floats({w.mixer_norm});
+    m.attention = Attention(w.attention);
+    m.ffn_norm = Floats({w.ffn_norm});
+    m.shortcut_norm = Floats({w.moe.pre_norm});
+    m.moe = Moe(w.moe, "MTP");
+  }
+
+  void Model(const CheckpointWeights& w, bool mtp) {
     model->embeddings_ = Bf16({w.embeddings}, false);
     model->output_ = Bf16({w.output});
     model->final_norm_ = Floats({w.final_norm});
@@ -424,6 +515,12 @@ struct Uploader {
         d.dense_w1 = Mxfp8({&b.dense->w1});
         d.dense_w2 = Mxfp8({&b.dense->w2});
       }
+    }
+    if (mtp && ok()) {
+      if (!w.mtp)
+        error = "the checkpoint has no MTP module";
+      else
+        Mtp(*w.mtp, *w.output);
     }
   }
 };
@@ -504,7 +601,7 @@ DeviceModel::~DeviceModel() {
 
 std::unique_ptr<DeviceModel> DeviceModel::Upload(
     const CheckpointWeights& weights, const WeightSource& source,
-    const Config& config, std::string* error) {
+    const Config& config, bool mtp, std::string* error) {
   auto fail = [&](std::string message) -> std::unique_ptr<DeviceModel> {
     if (error != nullptr)
       *error = std::move(message);
@@ -518,7 +615,7 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
                    .model = model.get(),
                    .allocations = &model->allocations_,
                    .resident = &model->bytes_};
-  measure.Model(weights);
+  measure.Model(weights, mtp);
   if (!measure.ok())
     return fail(measure.error);
 
@@ -536,7 +633,7 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
                   .measure = false,
                   .allocator = &allocator,
                   .stager = stager.get()};
-  upload.Model(weights);
+  upload.Model(weights, mtp);
   upload.SpreadBounced();
   std::string finish_error;
   const bool finished = stager->Finish(&finish_error);

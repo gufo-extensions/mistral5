@@ -88,11 +88,12 @@ __global__ __launch_bounds__(kThreads) void WriteStreamsKernel(
 }
 
 __global__ __launch_bounds__(kThreads) void RmsNormBKernel(
-    const std::uint16_t* __restrict__ x, const float* __restrict__ weight,
-    std::uint16_t* out, int width, float eps) {
+    const std::uint16_t* __restrict__ x, int x_stride,
+    const float* __restrict__ weight, std::uint16_t* out, int out_stride,
+    int width, float eps) {
   __shared__ float scratch[kThreads / kWave];
   const int t = blockIdx.x;
-  const std::uint16_t* xr = x + static_cast<std::size_t>(t) * width;
+  const std::uint16_t* xr = x + static_cast<std::size_t>(t) * x_stride;
   float ss = 0.0F;
   for (int i = threadIdx.x; i < width; i += kThreads) {
     const float v = Bf16ToF32(xr[i]);
@@ -101,11 +102,113 @@ __global__ __launch_bounds__(kThreads) void RmsNormBKernel(
   const float mean =
       __fdiv_rn(BlockSum(ss, scratch, kThreads), static_cast<float>(width));
   const float inv = __fdiv_rn(1.0F, sqrtf(__fadd_rn(mean, eps)));
-  std::uint16_t* o = out + static_cast<std::size_t>(t) * width;
+  std::uint16_t* o = out + static_cast<std::size_t>(t) * out_stride;
   for (int i = threadIdx.x; i < width; i += kThreads) {
     const float y = RoundBf16(__fmul_rn(Bf16ToF32(xr[i]), inv));
     o[i] = F32ToBf16(__fmul_rn(y, weight[i]));
   }
+}
+
+/// vLLM's fused add + RMSNorm (IR reference, spec model.md 4): s = a (+ b,
+/// rounded to BF16 first) + residual in FP32; the new residual is bf16(s),
+/// the norm reads the unrounded s.
+__global__ __launch_bounds__(kThreads) void AddRmsNormBKernel(
+    const std::uint16_t* __restrict__ a, const std::uint16_t* __restrict__ b,
+    const std::uint16_t* residual, const float* __restrict__ weight,
+    std::uint16_t* residual_out, std::uint16_t* out, int width, float eps) {
+  __shared__ float sum[kMaxWidth];
+  __shared__ float scratch[kThreads / kWave];
+  const std::size_t row = static_cast<std::size_t>(blockIdx.x) * width;
+  float ss = 0.0F;
+  for (int i = threadIdx.x; i < width; i += kThreads) {
+    float v = Bf16ToF32(a[row + i]);
+    if (b != nullptr)
+      v = RoundBf16(__fadd_rn(v, Bf16ToF32(b[row + i])));
+    v = __fadd_rn(v, Bf16ToF32(residual[row + i]));
+    sum[i] = v;
+    ss = fmaf(v, v, ss);
+  }
+  const float mean =
+      __fdiv_rn(BlockSum(ss, scratch, kThreads), static_cast<float>(width));
+  const float inv = __fdiv_rn(1.0F, sqrtf(__fadd_rn(mean, eps)));
+  for (int i = threadIdx.x; i < width; i += kThreads) {
+    if (residual_out != nullptr)
+      residual_out[row + i] = F32ToBf16(sum[i]);
+    const float y = RoundBf16(__fmul_rn(sum[i], inv));
+    out[row + i] = F32ToBf16(__fmul_rn(y, weight[i]));
+  }
+}
+
+__global__ __launch_bounds__(kThreads) void EmbedRowsKernel(
+    const std::uint16_t* __restrict__ table, const std::int32_t* tokens,
+    std::uint16_t* out, int out_stride, int hidden) {
+  const int t = blockIdx.x;
+  const std::uint16_t* row =
+      table + static_cast<std::size_t>(tokens[t]) * hidden;
+  std::uint16_t* o = out + static_cast<std::size_t>(t) * out_stride;
+  for (int h = threadIdx.x; h < hidden; h += kThreads)
+    o[h] = row[h];
+}
+
+constexpr int kArgmaxThreads = 1024;
+
+/// One block per row: the index of the largest value, the lowest index on
+/// ties (torch.argmax); NaN is never the largest. With `prob`, also its
+/// softmax probability.
+__global__ __launch_bounds__(kArgmaxThreads) void ArgmaxKernel(
+    const float* __restrict__ values, int width, std::int32_t* out,
+    float* prob) {
+  __shared__ float best_value[kArgmaxThreads / kWave];
+  __shared__ int best_index[kArgmaxThreads / kWave];
+  __shared__ float row_best;
+  const float* row = values + static_cast<std::size_t>(blockIdx.x) * width;
+  float best = -INFINITY;
+  int index = width;
+  for (int i = threadIdx.x; i < width; i += kArgmaxThreads) {
+    const float v = row[i];
+    if (v > best) {  // the first (lowest) index of this thread's maximum
+      best = v;
+      index = i;
+    }
+  }
+  const auto better = [](float v, int i, float w, int j) {
+    return v > w || (v == w && i < j);
+  };
+#pragma unroll
+  for (int offset = kWave / 2; offset > 0; offset >>= 1) {
+    const float v = __shfl_xor(best, offset, kWave);
+    const int i = __shfl_xor(index, offset, kWave);
+    if (better(v, i, best, index)) {
+      best = v;
+      index = i;
+    }
+  }
+  const int lane = threadIdx.x % kWave;
+  const int wave = threadIdx.x / kWave;
+  if (lane == 0) {
+    best_value[wave] = best;
+    best_index[wave] = index;
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    for (int w = 1; w < kArgmaxThreads / kWave; ++w)
+      if (better(best_value[w], best_index[w], best, index)) {
+        best = best_value[w];
+        index = best_index[w];
+      }
+    out[blockIdx.x] = index < width ? index : 0;
+    row_best = best;
+  }
+  if (prob == nullptr)
+    return;
+  __syncthreads();
+  const float top = row_best;
+  float sum = 0.0F;
+  for (int i = threadIdx.x; i < width; i += kArgmaxThreads)
+    sum += __expf(row[i] - top);
+  sum = BlockSum(sum, best_value, kArgmaxThreads);
+  if (threadIdx.x == 0)
+    prob[blockIdx.x] = 1.0F / sum;
 }
 
 __global__ __launch_bounds__(kThreads) void LayerNormKernel(
@@ -138,7 +241,8 @@ __global__ __launch_bounds__(kThreads) void LayerNormKernel(
 
 __global__ __launch_bounds__(kThreads) void GdpConvKernel(
     const std::uint16_t* __restrict__ proj, const float* __restrict__ weight,
-    std::uint16_t* state, std::uint16_t* out, int tokens) {
+    std::uint16_t* state, std::uint16_t* out, std::uint16_t* snapshots,
+    int tokens) {
   const int c = blockIdx.x * kThreads + threadIdx.x;
   if (c >= kGdpChannels)
     return;
@@ -160,6 +264,13 @@ __global__ __launch_bounds__(kThreads) void GdpConvKernel(
     h0 = h1;
     h1 = h2;
     h2 = xc;
+    if (snapshots != nullptr && t + 1 < tokens) {
+      std::uint16_t* snap = snapshots + static_cast<std::size_t>(t) *
+                                            (kGdpConv - 1) * kGdpChannels;
+      snap[c] = h0;
+      snap[kGdpChannels + c] = h1;
+      snap[2 * kGdpChannels + c] = h2;
+    }
   }
   state[c] = h0;
   state[kGdpChannels + c] = h1;
@@ -322,6 +433,14 @@ __global__ __launch_bounds__(kThreads) void GdpRecurrenceKernel(GdpArgs a) {
     if (tid % 4 == 0)
       a.out[static_cast<std::size_t>(t) * kGdpOut + h * kGdpValueDim + row] =
           F32ToBf16(out);
+    if (a.state_snapshots != nullptr && t + 1 < a.tokens) {
+      float* snap = a.state_snapshots +
+                    static_cast<std::size_t>(t) * kGdpStateFloats +
+                    static_cast<std::size_t>(h) * kGdpValueDim * kGdpKeyDim;
+#pragma unroll
+      for (int c = 0; c < kCols; ++c)
+        snap[row * kGdpKeyDim + col0 + c] = s[c];
+    }
     if (t + 1 < a.tokens)
       store(buffer ^ 1);
     __syncthreads();
@@ -925,7 +1044,47 @@ hipError_t WriteStreams(std::uint16_t* streams, const std::uint16_t* u1,
 hipError_t RmsNormB(const std::uint16_t* x, const float* weight,
                     std::uint16_t* out, int rows, int width, float eps,
                     hipStream_t stream) {
-  RmsNormBKernel<<<rows, kThreads, 0, stream>>>(x, weight, out, width, eps);
+  return RmsNormB(x, width, weight, out, width, rows, width, eps, stream);
+}
+
+hipError_t RmsNormB(const std::uint16_t* x, int x_stride, const float* weight,
+                    std::uint16_t* out, int out_stride, int rows, int width,
+                    float eps, hipStream_t stream) {
+  if (rows <= 0)
+    return hipSuccess;
+  RmsNormBKernel<<<rows, kThreads, 0, stream>>>(x, x_stride, weight, out,
+                                                out_stride, width, eps);
+  return hipGetLastError();
+}
+
+hipError_t AddRmsNormB(const std::uint16_t* a, const std::uint16_t* b,
+                       const std::uint16_t* residual, const float* weight,
+                       std::uint16_t* residual_out, std::uint16_t* out,
+                       int rows, int width, float eps, hipStream_t stream) {
+  if (width > kMaxWidth)
+    return hipErrorInvalidValue;
+  if (rows <= 0)
+    return hipSuccess;
+  AddRmsNormBKernel<<<rows, kThreads, 0, stream>>>(
+      a, b, residual, weight, residual_out, out, width, eps);
+  return hipGetLastError();
+}
+
+hipError_t EmbedRows(const Bf16Matrix& table, const std::int32_t* tokens,
+                     std::uint16_t* out, int out_stride, int rows,
+                     hipStream_t stream) {
+  if (rows <= 0)
+    return hipSuccess;
+  EmbedRowsKernel<<<rows, kThreads, 0, stream>>>(table.data, tokens, out,
+                                                 out_stride, table.cols);
+  return hipGetLastError();
+}
+
+hipError_t Argmax(const float* values, int rows, int width, std::int32_t* out,
+                  float* prob, hipStream_t stream) {
+  if (rows <= 0)
+    return hipSuccess;
+  ArgmaxKernel<<<rows, kArgmaxThreads, 0, stream>>>(values, width, out, prob);
   return hipGetLastError();
 }
 
@@ -940,7 +1099,7 @@ hipError_t LayerNorm(const std::uint16_t* x, const float* weight,
 hipError_t GdpConv(const GdpArgs& args, hipStream_t stream) {
   GdpConvKernel<<<Blocks(kGdpChannels, kThreads), kThreads, 0, stream>>>(
       args.proj, args.conv_weight, args.conv_state, args.conv_out,
-      args.tokens);
+      args.conv_snapshots, args.tokens);
   return hipGetLastError();
 }
 

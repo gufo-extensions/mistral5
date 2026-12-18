@@ -5,9 +5,9 @@ HIP runtime against the extension's CPU reference, the extension's tests and
 Gufo's functional API suites, measured December 18, 2026, with Mistral's
 checkpoint at revision `9cd610c3`: with the code of release 0.1.0 the
 numerical checks on Gufo 0.41.0 (`06aea4c2`), the tests on 0.41.0 and
-0.43.0, the text suites on 0.43.0 (`b4ffa663`); with the code of 0.2.0
-(not yet released) the image checks and suites on 0.43.0 and the tests on
-both.
+0.43.0, the text suites on 0.43.0 (`b4ffa663`); with the code of release
+0.2.0 the image and multi-token prediction checks and suites
+on 0.43.0 and the tests on both.
 
 ## The reference
 
@@ -88,8 +88,8 @@ The ctest `mistral5.forward` replays the two cases of
   so that the key selection takes part, and 8 greedy tokens.
 
 The runtime appends the prompt, then the reference's tokens one per pass.
-Every pass must pick the reference's best token, or either of its two best
-where they lie within 1.0, and the reference's 16 best logits may differ by
+Every pass must pick the reference's best token, or another of its 16 best
+within 1.0 of the best, and the reference's 16 best logits may differ by
 at most 2.0. The largest difference was 1.19 in both cases. This
 end-to-end figure follows near ties more than the kernels' precision: an
 expert that enters the top 10 with the other rounding moves every later
@@ -105,7 +105,9 @@ tokens, decode passes of one token and verification passes of up to 8 run
 the same products and attention in the same order. Last, the prompt runs in
 four groups of blocks while a second session appends the reference's tokens
 between two groups, as Gufo schedules a prompt beside decoding sessions;
-both sessions must again match the first run bit for bit.
+both sessions must again match the first run bit for bit. The model loads
+with its MTP module for this test; the MTP checks are described under
+[multi-token prediction](#multi-token-prediction).
 
 ### Long prompt
 
@@ -191,6 +193,80 @@ was the same. Of the seven suites outside `all`, `cache-stalls` and
 | `batch` | fail | Needs several sessions decoded in one pass (`physical_execution_width`); the runner decodes one session per step so far. |
 | `prefill-scheduling` (outside `all`) | fail | The short request's first text must arrive while an 8,861-token prompt is still in prefill. The pass is split into four groups of blocks with a decode step between two groups (at most one group per 512 tokens), which brought the longest wait between two of its tokens from 1.77 s to 0.68 s. But the short answer comes after 21 reasoning tokens, and the long prompt finishes first. With passes of 256 tokens the suite passed, at a third of the prefill rate. |
 
+## Multi-token prediction
+
+With `--speculative mtp` the checkpoint's MTP module drafts tokens and one
+trunk pass verifies them ([spec/model.md](spec/model.md), section 9.1).
+
+### Against the reference
+
+`forward.py --mtp 3` runs the module after every greedy token of a case and
+stores its three drafts and the 16 best logits of each; `mistral5.forward`
+drafts after the same tokens and compares the rows for as long as the
+drafts agree, with the trunk's tolerances. The runtime drafts with an MXFP8
+copy of the head, the reference with the BF16 head:
+
+| Case | Rows compared | Drafts equal to the reference's | Largest logit difference |
+| --- | ---: | ---: | ---: |
+| `chat_high` (24 steps) | 70 | 69 | 0.97 |
+| `harbor_topk32` (8 steps, top-k 32) | 22 | 20 | 1.60 |
+
+The differing drafts are near ties of the reference (within 1.0 of its
+best). With the BF16 head, `chat_high` matched in all 72 rows (largest
+difference 0.88). `harbor_topk32` lowers the MTP's top-k to 32 as the
+trunk's, which the module was not trained for; its drafts are mostly
+rejected.
+
+The test then decodes each case speculatively, teacher-forced: it drafts
+with the runner's cut (section 9.1 of the spec), verifies the anchor and the
+drafts in one pass and keeps the drafts that are the reference's next
+tokens. Every kept row's logits, and the frontier's after the rollback of
+the rest, must equal the one-token passes bit for bit; they do. `chat_high`
+keeps all 17 drafts of its 6 passes, `harbor_topk32` 2 of 9.
+
+Through the server, the same requests with and without `--speculative mtp`
+gave identical answers: four greedy chats of 256 tokens, two sampled ones
+with a seed (temperature 0.8, top-p 0.95) and a tool call (only the random
+call ID differed).
+
+### Acceptance
+
+`mistral5_mtp_bench` decodes four chat prompts (effort `high`, 256 tokens
+each, greedy) without drafts and with them, checks that both give the same
+tokens, and counts the accepted drafts per depth (conditional on the
+earlier ones):
+
+| Drafts per round | Depth 1 | Depth 2 | Depth 3 | Drafts kept per round |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 64 % (402/620) | | | 0.65 |
+| 3 | 63 % (298/475) | 56 % (167/296) | 49 % (82/167) | 1.15 |
+| up to 3, cut at 0.7 (default) | 62 % (318/509) | 58 % (138/238) | 58 % (57/99) | 1.01 of 1.79 drafted |
+
+With three drafts per round, the code prompt has the highest acceptance
+(74 % at depth 1), the German explanation the lowest (57 %). Speeds are in
+[BENCHMARKS.md](BENCHMARKS.md#multi-token-prediction).
+
+### Functional suites with drafting
+
+Every suite of the text runs above ran again with `--speculative mtp`, on
+Gufo 0.43.0 with the code of 0.2.0, the same batches and server options.
+Every result and failure was the same as without drafting, except:
+
+- `discovery`, `openai-count-tokens` and `messages-image-counts` fail with
+  `--expected-input-modalities text`, because 0.2.0 loads the vision
+  encoder by default and the server advertises image input. With
+  `text,image` all three pass with drafting.
+- `prefill-scheduling` passes with drafting. The short request's 24 tokens
+  (21 of them reasoning) took 10 rounds, with 14 of 20 drafts kept, so its
+  text arrived while the 8,861-token prompt was still in prefill. Without
+  drafting it fails (above). The pass depends on how many drafts the model
+  accepts.
+
+The cache suites (`cache` with its ten parts, `cache-edits`, `cache-depth`,
+`cache-concurrency`, `cache-stalls`, `cache-bridge`) pass with the MTP
+module's rows in the cached state. The 14 ctests pass on 0.43.0; on 0.41.0
+the extension builds and serves the same text with and without drafting.
+
 ## Images
 
 The image path (preprocessing, encoder, placement, cache identities) is
@@ -258,11 +334,23 @@ python3 tools/reference/forward.py "$M" --image shapes.png --generate 40 \
 mistral5_forward_probe "$M" shapes.safetensors
 mistral5_forward_probe "$M" shapes.safetensors --image shapes.png
 
-# Gufo's functional suites (from the Gufo checkout; a new output directory per run):
+# Multi-token prediction: the reference's drafts after every greedy token,
+# then drafting speed and acceptance (both decodes must agree):
+python3 tools/reference/forward.py "$M" --chat "Explain in two sentences why the sky is blue." \
+  --effort high --generate 24 --mtp 3
+mistral5_mtp_bench "$M" --drafts 3 --confidence 0.7
+
+# Gufo's functional suites (from the Gufo checkout; a new output directory per run;
+# --no-vision keeps the server text-only):
 python3 tests/functional/run.py --output build/functional/mistral5 \
   --sampling-preset provider --thinking-off-reasons --record-baseline \
   --expected-input-modalities text --suite all -- \
-  build/gufo serve llm --model "$M" --context 32768 --sessions 4
+  build/gufo serve llm --model "$M" --context 32768 --sessions 4 --no-vision
+# With drafting (the encoder loaded):
+python3 tests/functional/run.py --output build/functional/mistral5-mtp \
+  --sampling-preset provider --thinking-off-reasons --record-baseline \
+  --expected-input-modalities text,image --suite all -- \
+  build/gufo serve llm --model "$M" --context 32768 --sessions 4 --speculative mtp
 # The image suites:
 python3 tests/functional/run.py --output build/functional/mistral5-images \
   --sampling-preset provider --thinking-off-reasons --record-baseline \

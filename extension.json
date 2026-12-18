@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "name": "mistral5",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "api_version": ">= 0.3.76",
   "depends": [],
   "platforms": ["linux"],
@@ -21,7 +21,8 @@
     "mistral5_forward_test": { "requires": ["hip", "testing"], "role": "test" },
     "mistral5_vision_encoder_test": { "requires": ["hip", "testing"], "role": "test" },
     "mistral5_products_test": { "requires": ["hip", "testing"], "role": "test" },
-    "mistral5_forward_probe": { "requires": ["hip", "testing"], "role": "test" }
+    "mistral5_forward_probe": { "requires": ["hip", "testing"], "role": "test" },
+    "mistral5_mtp_bench": { "requires": ["hip", "testing"], "role": "test" }
   },
   "providers": [
     {
@@ -29,6 +30,7 @@
       "capability": "text_generation",
       "keys": ["safetensors:nemochonk"],
       "model_ids": ["mistral-5-nano"],
+      "speculative": ["mtp"],
       "target": "gufo_mistral5_text",
       "entry": "mistral5_provider_register"
     }
@@ -37,9 +39,16 @@
     {
       "name": "--no-vision",
       "type": "boolean",
-      "commands": ["serve llm", "prompt", "chat", "bench"],
+      "commands": ["serve", "prompt", "chat", "bench"],
       "providers": ["mistral5-nano"],
       "help": "Leave out the vision encoder (3.2 GiB of weights, 0.6 GiB of scratch); requests with images are then refused"
+    },
+    {
+      "name": "--mtp-drafts",
+      "type": "integer",
+      "commands": ["serve", "prompt", "chat", "bench"],
+      "providers": ["mistral5-nano"],
+      "help": "With --speculative mtp: most tokens the MTP module drafts per step, 1 to 7 (default 3, its training depth)"
     }
   ],
   "models": [

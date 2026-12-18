@@ -413,6 +413,7 @@ same module three times per draft round. Differences to the trunk layers:
   same fp8 format as the trunk. **OPEN**: the flag suggests the MTP was
   trained or validated with a bf16 K/V cache. Either choice is defensible;
   fp8 matches the reference, bf16 (1024-byte K/V rows) matches the flag.
+  This extension uses fp8, as served (model.md 9.1).
 
 ## 10. Prefill vs decode in the reference; bit-stable verify
 
@@ -573,7 +574,8 @@ checkpoint.
    `mxfp8/marlin.py:19-25`, `DG:694-739`, `MCFG:74-84`.
 2. **MTP K/V precision**: fp8 in the reference vs `mtp.dsa.fp8_kv_cache:
    false` (section 9). Checked: no consumer of `dsa_fp8_kv_cache` in the
-   fork; the draft shares `cache_config`.
+   fork; the draft shares `cache_config`. This extension follows the
+   reference (fp8).
 3. **Settled: fake-quantized weights.** The BF16 attention weights are not
    `e4m3(W/s) * s` (model.md 7.2); the served weight is that rounding.
 4. **Top-k ties** at the 2048th score: nondeterministic in the reference;

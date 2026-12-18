@@ -15,6 +15,8 @@ public:
   virtual ~ContinuationHooks() = default;
   /// Attention rows [first, end) are about to be written.
   virtual void BeforeWrite(std::uint32_t first, std::uint32_t end) = 0;
+  /// MTP cache rows [first, end) are about to be written.
+  virtual void BeforeWriteMtp(std::uint32_t first, std::uint32_t end) = 0;
   virtual void BeforeReset() = 0;
 };
 

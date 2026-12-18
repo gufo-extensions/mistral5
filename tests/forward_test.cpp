@@ -5,7 +5,7 @@
 // Every case of tests/fixtures/forward_golden.json
 // (tools/reference/forward.py --fixture) appends its prompt, then the
 // reference's greedy ids one at a time. Each pass must pick the reference's
-// best token, or either of its best two where they lie within kTieMargin,
+// best token, or another of its 16 best within kTieMargin of the best,
 // and the reference's 16 best logits may differ by kLogitTolerance at most
 // (BF16 activations: the two sides round in different orders).
 //
@@ -15,9 +15,18 @@
 // must not depend on the width of the pass that carries it, whether that
 // pass is a prefill pass (up to kMaxPrefillPassTokens tokens), a decode pass
 // of one token or a verification pass of up to kMaxPassTokens tokens.
-// Finally the prompt runs in four groups of blocks while a second session
+// Then the prompt runs in four groups of blocks while a second session
 // appends the greedy ids between them (Session::SetPrefillYield); both must
 // again match the first run bit for bit.
+//
+// The model loads with its MTP module. Where the reference stored MTP drafts
+// (forward.py --mtp), each greedy step first drafts kDrafts tokens after the
+// reference's next token: the drafts' logits must meet the same tolerances
+// for as long as the drafts agree. Finally the greedy ids are decoded
+// speculatively, teacher-forced: draft, verify the anchor and drafts in one
+// pass, keep the drafts that are the reference's next ids. Every kept row's
+// logits, and the frontier's after the rollback of the rest, must equal the
+// one-token passes' bit for bit.
 
 #include <algorithm>
 #include <cmath>
@@ -28,6 +37,7 @@
 #include <gufo/ext/json.hpp>
 #include <iostream>
 #include <map>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -51,6 +61,8 @@ namespace {
 // greedy flips in a 60-step chat run had reference gaps of 0.14 and 0.40.
 constexpr float kTieMargin = 1.0F;
 constexpr float kLogitTolerance = 2.0F;
+/// MTP drafts per step, the module's training depth.
+constexpr std::uint32_t kDrafts = 3;
 
 void Check(bool condition, const std::string& message) {
   if (!condition)
@@ -64,14 +76,15 @@ std::vector<std::int32_t> Ids(const json::Value& array) {
   return ids;
 }
 
-std::size_t ArgMax(const std::vector<float>& v) {
-  return static_cast<std::size_t>(std::max_element(v.begin(), v.end()) -
-                                  v.begin());
-}
-
 struct Pass {
   std::vector<std::int32_t> ids;  ///< the reference's 16 best, best first
   std::vector<float> logits;
+};
+
+/// The reference's MTP chain after one greedy token.
+struct MtpStep {
+  std::vector<std::int32_t> drafts;
+  std::vector<Pass> passes;
 };
 
 struct Case {
@@ -80,7 +93,16 @@ struct Case {
   std::vector<std::int32_t> prompt;
   std::vector<std::int32_t> generated;
   std::vector<Pass> passes;
+  std::vector<MtpStep> mtp;
 };
+
+Pass ReadPass(const json::Value& p) {
+  Pass pass;
+  pass.ids = Ids(*p.find("ids"));
+  for (const auto& v : p.find("logits")->items())
+    pass.logits.push_back(static_cast<float>(v.as_double()));
+  return pass;
+}
 
 std::vector<Case> LoadCases() {
   std::ifstream in(GUFO_MISTRAL5_FORWARD_GOLDEN);
@@ -96,12 +118,19 @@ std::vector<Case> LoadCases() {
         static_cast<std::uint32_t>(entry.member_size("index_top_k"));
     c.prompt = Ids(*entry.find("prompt_ids"));
     c.generated = Ids(*entry.find("generated_ids"));
-    for (const auto& p : entry.find("passes")->items()) {
-      Pass pass;
-      pass.ids = Ids(*p.find("ids"));
-      for (const auto& v : p.find("logits")->items())
-        pass.logits.push_back(static_cast<float>(v.as_double()));
-      c.passes.push_back(std::move(pass));
+    for (const auto& p : entry.find("passes")->items())
+      c.passes.push_back(ReadPass(p));
+    if (const auto* mtp = entry.find("mtp")) {
+      for (const auto& m : mtp->items()) {
+        MtpStep step;
+        step.drafts = Ids(*m.find("drafts"));
+        for (const auto& p : m.find("passes")->items())
+          step.passes.push_back(ReadPass(p));
+        Check(step.drafts.size() == kDrafts, c.name + ": MTP steps of " +
+                                                 std::to_string(kDrafts) +
+                                                 " drafts expected");
+        c.mtp.push_back(std::move(step));
+      }
     }
     Check(!c.prompt.empty() && !c.passes.empty(), c.name + ": empty case");
     cases.push_back(std::move(c));
@@ -109,23 +138,72 @@ std::vector<Case> LoadCases() {
   return cases;
 }
 
-/// Checks one pass against the reference; returns the largest logit error.
-float CheckPass(const Case& c, std::size_t index,
-                const std::vector<float>& logits) {
-  const Pass& want = c.passes[index];
+/// Checks logits against a reference pass; returns the largest error among
+/// the reference's 16 best.
+float CheckLogits(const Pass& want, std::span<const float> logits,
+                  const std::string& what) {
   float worst = 0.0F;
   for (std::size_t i = 0; i < want.ids.size(); ++i)
     worst = std::max(worst, std::fabs(logits[want.ids[i]] - want.logits[i]));
-  const auto got = static_cast<std::int32_t>(ArgMax(logits));
-  const bool tie = want.logits[0] - want.logits[1] < kTieMargin;
-  Check(got == want.ids[0] || (tie && got == want.ids[1]),
-        c.name + " pass " + std::to_string(index) + ": picks " +
-            std::to_string(got) + ", the reference " +
-            std::to_string(want.ids[0]));
-  Check(worst <= kLogitTolerance, c.name + " pass " + std::to_string(index) +
-                                      ": logits differ by " +
-                                      std::to_string(worst));
+  const auto got = static_cast<std::int32_t>(
+      std::max_element(logits.begin(), logits.end()) - logits.begin());
+  // A near tie in the reference may go either way.
+  const auto rank = static_cast<std::size_t>(
+      std::find(want.ids.begin(), want.ids.end(), got) - want.ids.begin());
+  const bool tie =
+      rank < want.ids.size() && want.logits[0] - want.logits[rank] < kTieMargin;
+  Check(got == want.ids[0] || tie,
+        what + ": picks " + std::to_string(got) + " (" +
+            std::to_string(logits[got]) + "; the reference's " +
+            (rank < want.ids.size() ? "rank " + std::to_string(rank) + ", " +
+                                          std::to_string(want.logits[rank])
+                                    : std::string("beyond its 16 best")) +
+            "), the reference " + std::to_string(want.ids[0]) + " (" +
+            std::to_string(logits[want.ids[0]]) + "; the reference's " +
+            std::to_string(want.logits[0]) + ")");
+  Check(worst <= kLogitTolerance,
+        what + ": logits differ by " + std::to_string(worst));
   return worst;
+}
+
+float CheckPass(const Case& c, std::size_t index,
+                const std::vector<float>& logits) {
+  return CheckLogits(c.passes[index], logits,
+                     c.name + " pass " + std::to_string(index));
+}
+
+struct DraftCheck {
+  float worst{0.0F};
+  std::size_t rows{0};    ///< draft rows compared
+  std::size_t agreed{0};  ///< drafts equal to the reference's
+};
+
+/// Drafts after `anchor` against the reference's chain, row by row while
+/// the drafts agree (a near tie may pick the reference's second best; the
+/// rows after it then see other inputs).
+void CheckDrafts(m5::Session& session, const Case& c, std::size_t step,
+                 DraftCheck& check) {
+  const MtpStep& want = c.mtp[step];
+  std::vector<std::int32_t> drafts(kDrafts);
+  std::vector<float> logits;
+  std::string error;
+  std::size_t drafted = 0;
+  Check(session.Draft(c.generated[step], drafts, 0.0F, &drafted, &error,
+                      &logits) &&
+            drafted == kDrafts,
+        error);
+  const std::size_t vocab = logits.size() / kDrafts;
+  for (std::size_t j = 0; j < kDrafts; ++j) {
+    const std::span<const float> row(logits.data() + j * vocab, vocab);
+    check.worst = std::max(
+        check.worst, CheckLogits(want.passes[j], row,
+                                 c.name + " step " + std::to_string(step) +
+                                     " draft " + std::to_string(j)));
+    ++check.rows;
+    if (drafts[j] != want.drafts[j])
+      return;
+    ++check.agreed;
+  }
 }
 
 void RunCase(m5::Model& model, const Case& c) {
@@ -144,7 +222,11 @@ void RunCase(m5::Model& model, const Case& c) {
   float worst = CheckPass(c, 0, logits);
   runs.push_back(logits);
   const std::size_t steps = std::min(c.generated.size(), c.passes.size() - 1);
+  DraftCheck drafts;
   for (std::size_t i = 0; i < steps; ++i) {
+    // Drafting leaves the trunk as it is.
+    if (i < c.mtp.size())
+      CheckDrafts(*session, c, i, drafts);
     Check(session->Append(std::span(&c.generated[i], 1), logits, &error),
           error);
     worst = std::max(worst, CheckPass(c, i + 1, logits));
@@ -204,11 +286,70 @@ void RunCase(m5::Model& model, const Case& c) {
   Check(peer_mismatches == 0,
         c.name + ": a peer's decode passes between the groups differ");
 
+  // Speculative decoding of the greedy ids, teacher-forced: the kept rows
+  // and the frontier after each rollback against the one-token passes.
+  Check(session->Reset(&error), error);
+  Check(session->Append(c.prompt, logits, &error), error);
+  std::size_t done = 0;
+  std::size_t rounds = 0;
+  std::size_t proposed = 0;
+  std::size_t accepted = 0;
+  const auto same = [&](const std::vector<float>& got, std::size_t run,
+                        const std::string& what) {
+    Check(std::memcmp(got.data(), runs[run].data(), vocab * 4) == 0,
+          c.name + ": " + what + " after " + std::to_string(run) +
+              " greedy ids differs from the one-token passes");
+  };
+  while (done < steps) {
+    const std::size_t room = std::min<std::size_t>(kDrafts, steps - done - 1);
+    if (room == 0) {
+      Check(session->Append(std::span(&c.generated[done], 1), logits, &error),
+            error);
+      same(logits, ++done, "the last token");
+      continue;
+    }
+    std::vector<std::int32_t> tokens(1 + room);
+    tokens[0] = c.generated[done];
+    // A cut at the runner's kind of confidence shortens some rounds.
+    std::size_t drafted = 0;
+    Check(session->Draft(tokens[0], std::span(tokens).subspan(1), 0.7F,
+                         &drafted, &error) &&
+              drafted >= 1 && drafted <= room,
+          error);
+    tokens.resize(1 + drafted);
+    Check(session->Verify(tokens, &error), error);
+    std::size_t kept = 1;
+    Check(session->ReadVerifyLogits(0, logits, &error), error);
+    same(logits, done + 1, "verify row 0");
+    while (kept < tokens.size() && tokens[kept] == c.generated[done + kept]) {
+      Check(session->ReadVerifyLogits(kept, logits, &error), error);
+      same(logits, done + kept + 1, "verify row " + std::to_string(kept));
+      ++kept;
+    }
+    Check(session->Keep(kept, &error), error);
+    Check(session->ReadLogits(logits, &error), error);
+    same(logits, done + kept, "the frontier");
+    ++rounds;
+    proposed += drafted;
+    accepted += kept - 1;
+    done += kept;
+  }
+  Check(session->Position() == c.prompt.size() + steps,
+        c.name + ": speculative decoding ends at the wrong position");
+
   std::cout << c.name << ": " << c.prompt.size() << " prompt tokens, " << steps
             << " greedy steps, largest logit error " << worst
             << ", prefill, one-token and " << batch
             << "-token passes agree, also in " << kGroups
             << " groups of blocks with a peer decoding in between\n";
+  if (!c.mtp.empty())
+    std::cout << c.name << ": MTP drafts match the reference in "
+              << drafts.agreed << " of " << drafts.rows
+              << " compared rows, largest logit error " << drafts.worst << "\n";
+  std::cout << c.name << ": speculative decoding in " << rounds
+            << " verify passes, " << accepted << " of " << proposed
+            << " drafts kept, every kept row and frontier as one-token "
+               "passes\n";
 }
 
 }  // namespace
@@ -230,7 +371,9 @@ int main(int argc, char** argv) {
     for (const auto& [top_k, group] : by_top_k) {
       std::string error;
       auto model = m5::Model::Load(
-          model_dir, {.max_context = 8192, .index_top_k = top_k}, &error);
+          model_dir,
+          {.max_context = 8192, .index_top_k = top_k, .mtp_drafts = kDrafts},
+          &error);
       Check(model != nullptr, "load failed: " + error);
       for (const Case* c : group)
         RunCase(*model, *c);

@@ -21,5 +21,12 @@ void mistral5_provider_register(gufo::ext::Registry& registry) {
       .bench_driver = nullptr,
       .prompt_driver = nullptr,
       .chat_driver = nullptr,
+      // The MTP module was trained for three drafts (params.json mtp.depth);
+      // --mtp-drafts overrides it.
+      .speculative_defaults = {{.backend = "mtp",
+                                .max_draft_tokens = 3,
+                                .min_draft_tokens = 1,
+                                .draft_policy = {},
+                                .draft_policies = {}}},
   });
 }

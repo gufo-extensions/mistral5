@@ -3,11 +3,11 @@
 A Gufo source extension for Mistral 5 Nano Preview (`mistralai/NemoChonk-Nano-95B-A7B-Preview`,
 95.2B parameters, 6.7B active per token) on AMD Strix Halo (`gfx1151`).
 
-> **Status:** 0.2.0 (not yet released) builds against Gufo 0.43.0 (extension
+> **Status:** 0.2.0 builds against Gufo 0.43.0 (extension
 > API 0.3). The model runs through `gufo serve llm`: chat with reasoning,
-> images, tool calls, structured output and Gufo's prompt cache. Not yet:
-> multi-token prediction drafting, decoding several sessions in one pass,
-> GGUF files. See
+> images, tool calls, structured output, drafting with the model's own
+> multi-token prediction module, and Gufo's prompt cache. Not yet: decoding
+> several sessions in one pass, GGUF files. See
 > [quality](docs/models/mistral-5-nano/QUALITY.md),
 > [benchmarks](docs/models/mistral-5-nano/BENCHMARKS.md) and the known limits
 > below.
@@ -42,8 +42,10 @@ out).
 On Strix Halo, a release build decodes 22.6 tokens per second (20.7 behind
 131,072 cached tokens) and reads a 2,048-token prompt at 1,316 tokens per
 second (489 behind 131,072 cached tokens). Loading from cold files takes
-24 seconds. Several users share the decode rate: the runner decodes them in
-turn. Details are in
+24 seconds. With [multi-token prediction](#multi-token-prediction)
+(`--speculative mtp`), greedy chat decodes at 31 to 36 tokens per second.
+Several users share the decode rate: the runner decodes them in turn.
+Details are in
 [BENCHMARKS.md](docs/models/mistral-5-nano/BENCHMARKS.md); numerical checks
 against the reference and Gufo's functional suites are in
 [QUALITY.md](docs/models/mistral-5-nano/QUALITY.md).
@@ -75,6 +77,40 @@ The image path follows
 [spec/vision.md](docs/models/mistral-5-nano/spec/vision.md); its checks
 against the reference are in
 [QUALITY.md](docs/models/mistral-5-nano/QUALITY.md#images).
+
+## Multi-token prediction
+
+```sh
+gufo serve llm --model mistral-5-nano --speculative mtp [--mtp-drafts 3]
+```
+
+The checkpoint carries a multi-token prediction (MTP) module, one block
+trained to predict three tokens ahead. With `--speculative mtp` it drafts up
+to `--mtp-drafts` tokens (1 to 7, default 3) after each sampled token, and
+one decode pass of the model checks them all. Drafts are kept while the
+request's sampler, drawing from the model's own logits at each position,
+picks them; the first draw that differs becomes the next token. The answers
+are those of decoding without drafts, for greedy and sampled requests alike
+(the random draws are the same, so a seed gives the same text).
+
+- A round stops early once the product of the drafts' probabilities under
+  the MTP module falls below 0.7, so unpredictable text costs few drafts.
+- The drafts are read from an MXFP8 copy of the output head (half the
+  head's 1.6 GB per draft step); the check uses the BF16 head.
+- Speed on Strix Halo (release build, one session, HTTP): greedy chats of
+  256 tokens decode at 30.7 to 36.2 tokens per second instead of 22.8,
+  sampled ones (temperature 0.8) at 28.2 and 36.6, a short tool call at
+  40.3; with `--mtp-drafts 1`, 29.3 to 33.3
+  ([BENCHMARKS.md](docs/models/mistral-5-nano/BENCHMARKS.md#multi-token-prediction)).
+  In greedy chat the model accepts about 64 % of the first drafts and 1.0
+  drafts per round in total; code is drafted best.
+- The first token waits for the first round's check: the time to the first
+  token grows by about 80 ms.
+- Memory: the module, the MXFP8 head and their scratch take 2.7 GiB more,
+  and each session about 0.1 GiB (at 32,768 tokens).
+
+Its checks against the reference and the acceptance per draft depth are in
+[QUALITY.md](docs/models/mistral-5-nano/QUALITY.md#multi-token-prediction).
 
 ## Model
 
@@ -115,7 +151,12 @@ mistral-common.
   decode, Gufo splits a pass into up to four groups of blocks (one per 512
   tokens) and lets them decode a token between two groups.
 - Prompt cache: each slot keeps the attention K/V rows, the indexer keys and
-  the GDP states, so Gufo can continue and restore conversations.
+  the GDP states (with drafting also the MTP module's rows and the last
+  token's hidden state), so Gufo can continue and restore conversations.
+- Drafting: the MTP module's attention keeps its own K/V and indexer rows,
+  written by every pass of the model from its final hidden states. A
+  verification pass keeps the GDP states after each of its tokens, so
+  rejected drafts roll back without recomputation.
 
 ## Known limits
 
@@ -124,7 +165,8 @@ mistral-common.
   output at a few tokens get no text. Most of Gufo's functional suites that
   fail do so for this reason (QUALITY.md lists every result).
 - Several users share one decode rate: the runner decodes them one step each,
-  in turn, about 22.6 tokens per second in total.
+  in turn, about 22.6 tokens per second in total (more with drafting, which
+  each session does in its own turn).
 - Beside decoding sessions, a prompt's 2,048-token pass runs in up to four
   groups of blocks, so the others wait up to about 0.7 s between tokens.
 - Tool arguments are JSON. Gufo's grammar admits their members only in the
@@ -135,7 +177,11 @@ mistral-common.
   tokens.
 - WebP images lose their transparency (Gufo's decoder drops it), and JPEG
   pixels can differ slightly from Pillow's decoder.
-- Not yet supported: multi-token prediction drafting, GGUF files.
+- Drafting is opt-in (`--speculative mtp`) and pays off less for text the
+  module predicts badly; see the acceptance in QUALITY.md. With drafting,
+  the first token comes about 80 ms later: it is sent with the first
+  round's checked drafts.
+- Not yet supported: GGUF files.
 - The checkpoint is Mistral's preview release.
 
 ## Build and test
@@ -166,7 +212,10 @@ C++ preprocessing, bit-identical) and `mistral5.vision` (the GPU encoder,
 within the reference's BF16 error); `mistral5.vision_prompt` checks the
 images of a chat prompt (placeholders, cache identities, realignment);
 `mistral5_vision_encoder_test probe` times the encoder on generated images
-or files.
+or files. `mistral5.forward` also checks the MTP module's drafts against
+`forward.py --mtp` and that speculative decoding equals one-token decoding
+bit for bit; `mistral5_mtp_bench MODEL [--drafts N] [--confidence C]`
+(built on request) measures drafting speed and acceptance.
 
 ## Tokenizer and chat format
 
@@ -185,12 +234,15 @@ or its tool grammars differ from the reference (tool schema numbers,
 
 | Extension | Gufo | Extension API |
 | --- | --- | --- |
+| 0.2.0 | `b4ffa663` (0.43.0) | 0.3.111 |
 | 0.1.0 | `b4ffa663` (0.43.0) | 0.3.111 |
 
 ## Release history
 
-- 0.2.0 (not yet released): image input with Mistral's vision encoder on
-  the GPU, loaded by default (`--no-vision` leaves it out).
+- 0.2.0 (2026-12-18): image input with Mistral's vision encoder on
+  the GPU, loaded by default (`--no-vision` leaves it out). Drafting with
+  the model's multi-token prediction module (`--speculative mtp`,
+  `--mtp-drafts`).
 - 0.1.0 (2026-12-18): first release. Text generation with reasoning, tool
   calls, structured output and the prompt cache on Mistral's checkpoint.
 

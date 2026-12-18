@@ -83,6 +83,31 @@ hipError_t RmsNormB(const std::uint16_t* x, const float* weight,
                     std::uint16_t* out, int rows, int width, float eps,
                     hipStream_t stream);
 
+/// As above on rows `x_stride` and `out_stride` elements apart.
+hipError_t RmsNormB(const std::uint16_t* x, int x_stride, const float* weight,
+                    std::uint16_t* out, int out_stride, int rows, int width,
+                    float eps, hipStream_t stream);
+
+/// vLLM's fused add + RMSNorm (the MTP's, spec model.md 4, 9): s = v +
+/// residual in FP32 with v = a, or bf16(a + b) when `b` is given;
+/// residual_out (if given) = bf16(s), out = bf16(bf16(s rsqrt(mean(s^2) +
+/// eps)) w). Rows of `width` elements, contiguous; `residual_out` may be
+/// `residual`.
+hipError_t AddRmsNormB(const std::uint16_t* a, const std::uint16_t* b,
+                       const std::uint16_t* residual, const float* weight,
+                       std::uint16_t* residual_out, std::uint16_t* out,
+                       int rows, int width, float eps, hipStream_t stream);
+
+/// out[t][0, hidden) = table[tokens[t]], rows `out_stride` elements apart.
+hipError_t EmbedRows(const Bf16Matrix& table, const std::int32_t* tokens,
+                     std::uint16_t* out, int out_stride, int rows,
+                     hipStream_t stream);
+
+/// out[r] = the index of the largest of values[r][0, width) (the lowest
+/// index on ties); with `prob`, prob[r] = its softmax probability.
+hipError_t Argmax(const float* values, int rows, int width, std::int32_t* out,
+                  float* prob, hipStream_t stream);
+
 /// LayerNorm with weight and bias in FP32, BF16 out.
 hipError_t LayerNorm(const std::uint16_t* x, const float* weight,
                      const float* bias, std::uint16_t* out, int rows, int width,
@@ -99,6 +124,11 @@ struct GdpArgs {
   float* state{nullptr};        ///< kGdpStateFloats
   std::uint16_t* out{nullptr};  ///< [tokens][kGdpOut], the gated norm
   float* prep{nullptr};         ///< scratch [tokens][kGdpHeads][kGdpPrepFloats]
+  /// Optional (speculative verify): the conv window [tokens - 1][kGdpConv -
+  /// 1][kGdpChannels] and the state [tokens - 1][kGdpStateFloats] after each
+  /// token but the last, whose are conv_state and state.
+  std::uint16_t* conv_snapshots{nullptr};
+  float* state_snapshots{nullptr};
   int tokens{0};
 };
 

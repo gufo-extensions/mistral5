@@ -56,7 +56,7 @@ Notation:
 | MoE | 512 experts, top-10, `routed_scale` 3.16, expert 768 → 4096 → 768, latent 768 with RMSNorm, 1 shared expert 3072 → 4096 → 3072, sigmoid scores, normalized top-k, load-balancing bias in score space, shortcut MoE | P `moe`; CFG:578-596 |
 | wide residual | 3 streams, `max_forget` 0.1 (`write_init_scale` 0.01 and `retention.init` 0.999 are training inits, not read) | P `residual.wide_residual`; CFG:574-576 |
 | logits | FP32, untied head, no soft-cap | P `unemb_logits_in_fp32`, `tied_embeddings:false`, `softmax_tanh_gating:null`; CFG:636-637; ML5/model.py:1059-1070 |
-| MTP | 1 layer, reused for depth 3 (draft 3 tokens), Megatron norms, MoE with shortcut, DSA with BF16 KV cache | P `mtp`; CFG:850-939 |
+| MTP | 1 layer, reused for depth 3 (draft 3 tokens), Megatron norms, MoE with shortcut, DSA with its own caches (K/V FP8 as served, attention.md 9) | P `mtp`; CFG:850-939 |
 
 ## 2. Layer structure
 
@@ -212,7 +212,9 @@ Both mixers take `x_mix` (BF16 `[T,3072]`, the normed read) and return
     `k_norm [128]`, eps 1e-6.
 
   There is no q/k RMSNorm and no sink tensor. The KV cache is FP8 in the trunk
-  (P `dsa.fp8_kv_cache`) and BF16 in the MTP (P `mtp.dsa.fp8_kv_cache:false`).
+  (P `dsa.fp8_kv_cache`). The MTP's flag `mtp.dsa.fp8_kv_cache` is false,
+  but the reference serves its K/V in the same FP8 format
+  ([attention.md](attention.md), section 9).
 
 ## 3. Wide residual
 
@@ -594,6 +596,8 @@ Inputs for drafting the token after `t_{i+1}`:
   - Later steps: the MTP's own normed output, which is used both for logits
     and as the next step's hidden
     (`git:vllm/v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py:331-337, 384-388`).
+- At image positions the embedding is the image's embedding row, as in the
+  trunk's input (the drafter receives the multimodal embeddings).
 
 ```
 e  = RMSNorm_B(mtp_norm_e)( tok_embeddings[t_{i+1}] )     # Megatron norm strategy (ML5/mtp.py:229-233, 284-289)
@@ -604,7 +608,7 @@ x  = concat(e, hh) · W_mtpᵀ                               # order: embeddings
 res = x
 a_in = RMSNorm_B(attention_norm)(x)
 sc   = RMSNorm_B(shortcut_moe_pre_norm)(res)              # routed path reads the residual BEFORE attention
-a    = DSA_mtp(a_in)                                      # own indexer, BF16 KV cache
+a    = DSA_mtp(a_in)                                      # own indexer and caches (K/V FP8 as served, attention.md 9)
 f_in, res = FusedAddRMSNorm(ffn_norm)(a, res)             # res = bf16(a + res)
 m    = RoutedLatent(sc) + SharedExpert(f_in)              # BF16 add (ML5/mtp.py:189)
 out, _ = FusedAddRMSNorm(mtp_norm)(m, res)                # final norm of (m + res) (ML5/mtp.py:293-296)
@@ -616,6 +620,41 @@ trunk's (HDR `mtp_layers.0.*`: 512 MXFP4 experts, MXFP8 attention, BF16 latent
 projections and gate, FP32 `router_biases`). Names map via ML5/mtp.py:52-79:
 `mtp_linear` → `eagle_linear`, `mtp_norm` → final `norm`, `mtp_norm_e/h`.
 
+### 9.1 This extension
+
+`--speculative mtp` loads the module; `--mtp-drafts` (1 to 7, default 3)
+sets the most drafts per round. `tools/reference/forward.py --mtp N` is the
+CPU reference (`Mtp` there), and its fixture drives `mistral5.forward`.
+
+- **Cache rows.** MTP row i holds the K/V and indexer key of the pair
+  (`h_i`, `t_{i+1}`), vLLM's EAGLE layout: a session at position p has p - 1
+  rows. Every trunk pass (prefill, decode, verify) writes the rows of its
+  tokens from the trunk's final-normed readouts. Only the keys and values
+  are computed there, from the whole QKV product, so that a row does not
+  depend on the pass. K/V and indexer keys use the trunk's FP8 format
+  ([attention.md](attention.md), section 9). The cache keeps these rows,
+  and the frontier's readout `h`, with the trunk's state.
+- **Drafting.** From the frontier's readout and the sampled token (the
+  anchor) the module runs one row per step. A step's attention sees the
+  rows before it, including this round's draft rows; the verify pass
+  overwrites those with the trunk's readouts. Each draft is the argmax of an
+  MXFP8 copy of the shared head (its own block scales, the smallest power of
+  two that keeps a block of 32 within E4M3's 448), half the BF16 head's
+  1.6 GB per step; the verify pass judges every draft with the BF16 head.
+  A round stops after the draft that brings the product of the drafts'
+  softmax probabilities below 0.7.
+- **Verification.** The anchor and the drafts run as one trunk pass, with
+  logits for every position; a token's numbers do not depend on the width
+  of its pass. The GDP blocks keep their convolution and recurrent states
+  after every token of the pass. Keeping k tokens restores the states after
+  the k-th, its readout and its logits; attention rows beyond the frontier
+  are overwritten by later passes.
+- **Acceptance.** The runner samples every position's logits with the
+  request's sampler, as one-token steps would, and keeps the drafts while the
+  draw equals them; the first draw that differs is the next round's anchor.
+  The tokens and the sampler's random draws are those of decoding without
+  drafts.
+
 ## 10. Other findings
 
 - There are no biases anywhere in the trunk linears.
@@ -625,7 +664,8 @@ projections and gate, FP32 `router_biases`). Names map via ML5/mtp.py:52-79:
 - Recurrent/caches state per sequence:
   - GDP conv + delta state in 32 blocks.
   - DSA K/V (FP8) and indexer keys (FP8) in 8 blocks.
-  - BF16 K/V for the MTP.
+  - The MTP's own K/V and indexer keys (FP8 as served; the config's flag
+    says BF16, [attention.md](attention.md) 9).
 - Wide-residual streams are not cached across tokens; they exist only within a
   forward pass.
 - The GDP blocks without FFN (2, 6, 11, …, 35) write only through
@@ -679,11 +719,14 @@ projections and gate, FP32 `router_biases`). Names map via ML5/mtp.py:52-79:
 7. **Fused add-RMSNorm in the MTP.**
    - The IR reference normalizes the FP32 sum (`git:vllm/ir/ops/layernorm.py:43-62`).
    - vLLM's CUDA/ROCm kernels may normalize the BF16-rounded sum; not checked.
-   - The difference is at most a BF16 ulp.
+   - The difference is at most a BF16 ulp. This extension and
+     `forward.py` follow the IR reference.
 8. **MXFP8 linear backend on ROCm/AMD in vLLM.** Not traced; presumably emulation (A16, 7.3).
-9. **MTP token/position convention.**
-   - The standard EAGLE shift is assumed: embedding of `t_{i+1}` with hidden `h_i` gives logits for `t_{i+2}`.
-   - Read: the speculator lines cited in 9, not the full proposer.
+9. **Settled: MTP token/position convention.**
+   - The standard EAGLE shift: embedding of `t_{i+1}` with hidden `h_i` gives logits for `t_{i+2}`.
+   - Read: the speculator lines cited in 9, not the full proposer. With this
+     convention the trunk accepts about 64 % of the first drafts in greedy
+     chat ([QUALITY.md](../QUALITY.md#multi-token-prediction)).
 10. **E8M0 special values in the checkpoint.**
     - `0xFF` (NaN) or `0` scales in `experts.*.weight_scale` are not checked.
     - FP32 qscales are asserted to be normal powers of two only on the CPU load path (ML5/model.py:137-145).

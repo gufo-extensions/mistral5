@@ -297,3 +297,19 @@ gufo_extension_target(
 if(TARGET mistral5_forward_probe)
   set_target_properties(mistral5_forward_probe PROPERTIES EXCLUDE_FROM_ALL ON)
 endif()
+
+# MTP drafting speed and acceptance on the model (greedy), built on request.
+gufo_extension_target(
+  NAME mistral5_mtp_bench
+  SOURCES
+    tests/mtp_bench.cpp
+  LINK_LIBRARIES
+    gufo_mistral5_hip
+    gufo_mistral5
+    gufo_ext_runtime
+    hip::host
+    ${_gufo_mistral5_test_libs}
+)
+if(TARGET mistral5_mtp_bench)
+  set_target_properties(mistral5_mtp_bench PROPERTIES EXCLUDE_FROM_ALL ON)
+endif()

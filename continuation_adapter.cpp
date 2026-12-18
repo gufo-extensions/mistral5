@@ -98,9 +98,16 @@ public:
       throw std::logic_error("Mistral 5 slot is not ready for execution");
   }
   void BeforeWrite(std::uint32_t first, std::uint32_t end) override {
+    Guard(false, first, end);
+  }
+  void BeforeWriteMtp(std::uint32_t first, std::uint32_t end) override {
+    Guard(true, first, end);
+  }
+  void Guard(bool mtp, std::uint32_t first, std::uint32_t end) {
     RequireIdle();
     for (const auto& component : adapter.layout_.Components())
-      if (component.descriptor.kind == cache::ComponentKind::kAppendRows)
+      if (component.descriptor.kind == cache::ComponentKind::kAppendRows &&
+          (component.part == ContinuationPart::kMtpRows) == mtp)
         guard.BeforeOverwrite(component.descriptor.id, first, end);
   }
   void BeforeReset() override {
@@ -154,7 +161,7 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
                                          cache::Identity identity)
     : model_(std::move(model)),
       context_(context),
-      layout_(Require(model_).config(), context),
+      layout_(Require(model_).config(), context, model_->MtpDrafts() > 0),
       identity_(std::move(identity)) {
   if (identity_.empty())
     throw std::invalid_argument("invalid Mistral 5 adapter configuration");
@@ -163,8 +170,10 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
       identity_.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
   };
   // Component layout version: E4M3 K/V and indexer rows with F32 scales,
-  // BF16 conv windows, F32 GDP states.
+  // BF16 conv windows, F32 GDP states; with the MTP module its E4M3 rows
+  // and BF16 hidden.
   put(1);
+  put(layout_.Mtp() ? 1 : 0);
   put(context);
   for (const auto& component : layout_.Components())
     descriptors_.push_back(component.descriptor);
@@ -236,6 +245,7 @@ void* ContinuationAdapter::RowData(
     case ContinuationPart::kKvScales:
     case ContinuationPart::kIndex:
     case ContinuationPart::kIndexScales:
+    case ContinuationPart::kMtpRows:
       return state.session->ContinuationData(component.tensor, component.layer);
     default:
       throw std::invalid_argument("component has no append rows");
@@ -313,6 +323,7 @@ ContinuationAdapter::Region ContinuationAdapter::PrivateRegion(
     case ContinuationPart::kLogits:
     case ContinuationPart::kConv:
     case ContinuationPart::kGdpState:
+    case ContinuationPart::kMtpHidden:
       return Region{
           {{state.session->ContinuationData(component.tensor, component.layer),
             0, bytes}}};

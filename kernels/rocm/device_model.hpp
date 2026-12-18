@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -106,6 +107,24 @@ struct DeviceBlock {
   Mxfp8Matrix dense_w2;
 };
 
+/// The multi-token prediction module (spec model.md 9): one attention + MoE
+/// block on a plain residual, all norms variant B.
+struct DeviceMtp {
+  Mxfp8Matrix linear;  ///< mtp_linear [hidden][2 * hidden]
+  const float* norm_e{nullptr};
+  const float* norm_h{nullptr};
+  const float* norm{nullptr};  ///< mtp_norm, before the shared head
+  const float* attention_norm{nullptr};
+  DeviceAttention attention;
+  const float* ffn_norm{nullptr};
+  const float* shortcut_norm{nullptr};
+  DeviceMoe moe;
+  /// The shared output head as MXFP8 with block scales of its own, for the
+  /// drafts only: half the BF16 head's bytes per draft step. The verify
+  /// pass judges every draft with the BF16 head.
+  Mxfp8Matrix draft_head;
+};
+
 /// Every trunk tensor on the device, in the formats the kernels read: BF16
 /// matrices as stored, MXFP8 linears rounded at load as vLLM does (e4m3 +
 /// E8M0), MXFP4 experts as stored, vectors widened to FP32 and the
@@ -116,9 +135,10 @@ public:
   DeviceModel(const DeviceModel&) = delete;
   DeviceModel& operator=(const DeviceModel&) = delete;
 
+  /// With `mtp`, the MTP module too (the checkpoint must have it).
   [[nodiscard]] static std::unique_ptr<DeviceModel> Upload(
       const CheckpointWeights& weights, const WeightSource& source,
-      const Config& config, std::string* error = nullptr);
+      const Config& config, bool mtp, std::string* error = nullptr);
 
   [[nodiscard]] const Bf16Matrix& embeddings() const noexcept {
     return embeddings_;
@@ -131,6 +151,10 @@ public:
   [[nodiscard]] const std::vector<DeviceBlock>& blocks() const noexcept {
     return blocks_;
   }
+  /// Null unless uploaded with the MTP module.
+  [[nodiscard]] const DeviceMtp* mtp() const noexcept {
+    return mtp_ ? &*mtp_ : nullptr;
+  }
   [[nodiscard]] std::size_t ResidentBytes() const noexcept { return bytes_; }
 
 private:
@@ -142,6 +166,7 @@ private:
   const float* final_norm_{nullptr};
   ConnectionFactors readout_;
   std::vector<DeviceBlock> blocks_;
+  std::optional<DeviceMtp> mtp_;
   std::vector<void*> allocations_;
   std::size_t bytes_{0};
 };

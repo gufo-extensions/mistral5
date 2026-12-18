@@ -27,6 +27,10 @@ enum class ContinuationPart : std::uint8_t {
   kKvScales,
   kIndex,
   kIndexScales,
+  /// The MTP's attention rows (one less than the trunk's) and the
+  /// frontier's hidden, its private input.
+  kMtpRows,
+  kMtpHidden,
 };
 
 struct ContinuationComponent {
@@ -41,7 +45,8 @@ inline constexpr std::size_t kContinuationMetadataBytes = 16;
 
 class ContinuationLayout {
 public:
-  ContinuationLayout(const Config& config, std::uint32_t context);
+  /// `mtp`: the sessions keep the MTP module's state too.
+  ContinuationLayout(const Config& config, std::uint32_t context, bool mtp);
   [[nodiscard]] std::span<const ContinuationComponent> Components() const {
     return components_;
   }
@@ -53,8 +58,10 @@ public:
   /// Rows and private state share the same committed pages.
   [[nodiscard]] std::vector<cache::BackingClass> BackingPlan(
       std::size_t ram_bytes) const;
+  [[nodiscard]] bool Mtp() const noexcept { return mtp_; }
 
 private:
+  bool mtp_;
   std::uint32_t context_;
   std::vector<ContinuationComponent> components_;
 };

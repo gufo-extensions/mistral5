@@ -5,6 +5,7 @@ usage: forward.py MODEL_DIR (--tokens IDS | --chat TEXT | --chat-file PATH | --t
                   [--generate N] [--effort none|low|high|max] [--topk K]
                   [--fp32-streams] [--save OUT.safetensors] [--threads N]
                   [--fixture OUT.json --fixture-name NAME] [--image SPEC ...]
+                  [--mtp N]
 
 MODEL_DIR is the consolidated checkpoint (params.json, tekken.json,
 consolidated-*.safetensors). The pass follows docs/models/mistral-5-nano/spec
@@ -47,6 +48,11 @@ greedy ids, the 16 best logits of every pass) for the GPU test
 before it (`mistral5_forward_probe --dump TRACE`) and compares with that
 implementation's streams after it, so that each block's own error shows
 without what earlier blocks passed on.
+
+`--mtp N` runs the MTP module beside the trunk (spec model.md 9): its cache
+rows over the prompt, then after every greedy token a chain of N greedy
+drafts, which are dropped again (the trunk decodes one token at a time); it
+prints the drafts and their greedy acceptance, and `--fixture` stores them.
 
 `--image SPEC` (repeatable, with `--chat`) puts images before the chat text
 of the user message, as data URLs through mistral-common's tokenizer. SPEC is
@@ -203,6 +209,14 @@ def rmsnorm_b(x, w):
     x = x.to(F32)
     y = (x * torch.rsqrt((x * x).mean(-1, keepdim=True) + EPS)).to(BF16)
     return (y.to(F32) * w).to(BF16)
+
+
+def fused_add_rmsnorm_b(x, residual, w):
+    """vLLM's fused add + RMSNorm (IR reference): the new residual is
+    bf16(x + residual), the norm reads the unrounded FP32 sum."""
+    s = x.to(F32) + residual.to(F32)
+    y = (s * torch.rsqrt((s * s).mean(-1, keepdim=True) + EPS)).to(BF16)
+    return (y.to(F32) * w).to(BF16), s.to(BF16)
 
 
 def clamped_relu2_once(a):
@@ -371,6 +385,12 @@ class Attention:
         o = out.to(BF16).reshape(t_len, ATT_HEADS * ATT_DIM)
         return linear(o, w.linear(p + "wo"))
 
+    def truncate(self, rows):
+        """Drops the cache rows from `rows` on (draft rows not kept)."""
+        self.keys = self.keys[:rows]
+        self.values = self.values[:rows]
+        self.index_keys = self.index_keys[:rows]
+
 
 # ------------------------------------------------------------------------ FFN
 
@@ -508,12 +528,84 @@ class Model:
         return logits[0], h_out, trace, routes
 
 
+class Mtp:
+    """The multi-token prediction module (spec model.md 9): one attention +
+    MoE block on a plain residual, its own attention caches (fp8 K/V and
+    indexer keys, as the reference serves them, attention.md 9).
+
+    Its cache row i holds the input (h_i, t_{i+1}): the trunk's final-normed
+    hidden of position i and the next token's embedding (the image embedding
+    at image positions), the EAGLE shift. A draft row takes the MTP's own
+    output as the hidden of the next."""
+
+    def __init__(self, model, topk):
+        ck, self.wts = model.ck, model.wts
+        p = "mtp_layers.0."
+        self.norm_e = ck.get("mtp_norm_e.weight").to(F32)
+        self.norm_h = ck.get("mtp_norm_h.weight").to(F32)
+        self.norm = ck.get("mtp_norm.weight").to(F32)
+        self.attn_norm = ck.get(p + "attention_norm.weight").to(F32)
+        self.ffn_norm = ck.get(p + "ffn_norm.weight").to(F32)
+        self.sc_norm = ck.get(p + "shortcut_moe_pre_norm.weight").to(F32)
+        self.attention = Attention(self.wts, p + "attention.", topk)
+        self.moe = Moe(self.wts, p)
+        self.shared = p + "shared_experts."
+        self.embeddings = model.embeddings
+
+    def rows(self):
+        return self.attention.keys.shape[0]
+
+    def __call__(self, embeds, hidden):
+        """Appends rows for (hidden[i], embeds[i]); returns their normed
+        outputs [n, H] (BF16) and the last row's logits (FP32)."""
+        cat = torch.cat([rmsnorm_b(embeds, self.norm_e), rmsnorm_b(hidden, self.norm_h)], -1)
+        x = linear(cat, self.wts.linear("mtp_linear"))
+        a_in = rmsnorm_b(x, self.attn_norm)
+        sc = rmsnorm_b(x, self.sc_norm)  # the routed path reads the block input
+        a = self.attention(a_in)
+        f_in, res = fused_add_rmsnorm_b(a, x, self.ffn_norm)
+        routed, _ = self.moe.routed(sc)
+        shared = dense_ffn(self.wts, self.shared, f_in)
+        m = (routed.to(F32) + shared.to(F32)).to(BF16)
+        out, _ = fused_add_rmsnorm_b(m, res, self.norm)
+        logits = out[-1:].to(F32) @ self.wts.bf16("output.weight").T
+        return out, logits[0]
+
+    def embed(self, ids, image_rows=None):
+        e = self.embeddings[torch.tensor(ids)].clone()
+        if image_rows is not None:
+            at = torch.tensor(ids) == IMG_ID
+            if int(at.sum()):
+                e[at] = image_rows.to(e.dtype)
+        return e
+
+    def chain(self, anchor, hidden, count):
+        """Drafts `count` tokens after `anchor` greedily from the trunk's
+        hidden of the position before it; keeps only the anchor's row."""
+        keep = self.rows() + 1
+        drafts, passes = [], []
+        token, h = anchor, hidden[None]
+        for _ in range(count):
+            h, logits = self(self.embed([token]), h)
+            token = int(torch.argmax(logits))
+            drafts.append(token)
+            passes.append(logits)
+        self.attention.truncate(keep)
+        return drafts, passes
+
+
 # ----------------------------------------------------------------------- main
 
-def add_fixture_case(args, ids, generated, all_logits):
+def top16(logits):
+    top = torch.topk(logits, 16)
+    return {"ids": [int(i) for i in top.indices], "logits": [round(float(v), 4) for v in top.values]}
+
+
+def add_fixture_case(args, ids, generated, all_logits, mtp_steps=None):
     """Adds (or replaces) one case in a compact JSON fixture for the GPU test
     `mistral5.forward`: the prompt and greedy ids and the 16 best logits of
-    every pass."""
+    every pass; with `--mtp`, per greedy token the MTP's drafts after it and
+    the 16 best logits of each draft row."""
     path = args.fixture
     fixture = json.loads(path.read_text()) if path.exists() else {
         "generator": "tools/reference/forward.py --fixture", "cases": []}
@@ -526,13 +618,12 @@ def add_fixture_case(args, ids, generated, all_logits):
         prompt = {"chat": args.chat, "effort": args.effort}
         if args.image:
             prompt["images"] = args.image
-    passes = []
-    for logits in all_logits:
-        top = torch.topk(logits, 16)
-        passes.append({"ids": [int(i) for i in top.indices],
-                       "logits": [round(float(v), 4) for v in top.values]})
+    passes = [top16(logits) for logits in all_logits]
     case = {"name": args.fixture_name or "case", "prompt": prompt, "index_top_k": args.topk,
             "prompt_ids": ids, "generated_ids": generated, "passes": passes}
+    if mtp_steps:
+        case["mtp"] = [{"drafts": drafts, "passes": [top16(lg) for lg in lgs]}
+                       for drafts, lgs in mtp_steps]
     fixture["cases"] = [c for c in fixture["cases"] if c["name"] != case["name"]] + [case]
     path.write_text(json.dumps(fixture, indent=1) + "\n")
     print("fixture case", case["name"], "->", path)
@@ -651,6 +742,7 @@ def main():
     ap.add_argument("--fixture-name")
     ap.add_argument("--threads", type=int, default=16)
     ap.add_argument("--image", action="append", metavar="SPEC")
+    ap.add_argument("--mtp", type=int, default=0, metavar="N")
     args = ap.parse_args()
     if args.image and args.chat is None and args.chat_file is None:
         ap.error("--image needs --chat or --chat-file")
@@ -675,6 +767,14 @@ def main():
     t0 = time.time()
     logits, h_out, trace, routes = model.forward(ids, keep_streams=args.save is not None, image_rows=rows)
     print(f"prefill {time.time() - t0:.1f} s", flush=True)
+    mtp, mtp_steps = None, []
+    if args.mtp:
+        t0 = time.time()
+        mtp = Mtp(model, args.topk)
+        if len(ids) > 1:
+            mtp(mtp.embed(ids[1:], rows), h_out[:-1])
+        print(f"MTP prefill {time.time() - t0:.1f} s", flush=True)
+    pending = h_out[-1]
     all_logits = [logits]
     generated = []
     for _ in range(args.generate):
@@ -682,10 +782,32 @@ def main():
         generated.append(nxt)
         if nxt == raw.eos_id:
             break
+        if mtp is not None:
+            mtp_steps.append(mtp.chain(nxt, pending, args.mtp))
         t0 = time.time()
-        logits, _, _, _ = model.forward([nxt])
+        logits, h, _, _ = model.forward([nxt])
+        pending = h[-1]
         all_logits.append(logits)
-        print(f"  {nxt:6d} {raw.id_to_piece(nxt)!r} ({time.time() - t0:.1f} s)", flush=True)
+        drafted = f" drafts {mtp_steps[-1][0]}" if mtp is not None else ""
+        print(f"  {nxt:6d} {raw.id_to_piece(nxt)!r} ({time.time() - t0:.1f} s){drafted}", flush=True)
+    if mtp_steps:
+        # Greedy acceptance: drafts after token j against tokens j + 1, ...
+        accepted, depth_hits, depth_tries = [], [0] * args.mtp, [0] * args.mtp
+        for j, (drafts, _) in enumerate(mtp_steps):
+            future = generated[j + 1:j + 1 + args.mtp]
+            if len(future) < args.mtp:
+                break
+            n = 0
+            while n < args.mtp and drafts[n] == future[n]:
+                n += 1
+            accepted.append(n)
+            for d in range(min(n + 1, args.mtp)):
+                depth_tries[d] += 1
+                depth_hits[d] += d < n
+        if accepted:
+            rates = [f"{h}/{t}" for h, t in zip(depth_hits, depth_tries)]
+            print(f"MTP greedy acceptance: {sum(accepted) / len(accepted):.2f} of {args.mtp} drafts per step "
+                  f"over {len(accepted)} steps; per depth {rates}")
 
     top = torch.topk(all_logits[0], 8)
     print("top-8 after the prompt:", [(int(i), raw.id_to_piece(int(i)), round(float(v), 3))
@@ -712,7 +834,7 @@ def main():
         print("saved", args.save)
 
     if args.fixture:
-        add_fixture_case(args, ids, generated, all_logits)
+        add_fixture_case(args, ids, generated, all_logits, mtp_steps)
 
 
 if __name__ == "__main__":

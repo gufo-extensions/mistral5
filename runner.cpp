@@ -43,6 +43,13 @@ using namespace gufo::ext;
 
 constexpr std::string_view kStateAbi =
     "mistral5/state/v1;kv=e4m3;conv=bf16;gdp=f32";
+/// With the MTP module the state has its rows and hidden too.
+constexpr std::string_view kMtpStateAbi = ";mtp=e4m3+bf16-hidden";
+/// MTP drafts per step without --mtp-drafts: the module's training depth.
+constexpr std::uint32_t kDefaultMtpDrafts = 3;
+/// A round drafts on while the product of its drafts' MTP probabilities
+/// stays at least this (Session::Draft); measured with mistral5_mtp_bench.
+constexpr float kMtpMinConfidence = 0.7F;
 constexpr std::uint32_t kDefaultContext = 131072;
 
 // Beside decoders, a prompt keeps its 2,048-token pass and splits it into
@@ -162,6 +169,9 @@ public:
         encoder_(std::move(encoder)),
         tokenizer_(std::move(tokenizer)),
         context_(context),
+        drafts_(model_->MtpDrafts()),
+        state_abi_(std::string(kStateAbi) +
+                   std::string(drafts_ > 0 ? kMtpStateAbi : "")),
         vocabulary_(model_->config().vocab_size),
         bos_(tokenizer_->bos()),
         eos_(tokenizer_->eos()),
@@ -175,7 +185,7 @@ public:
       identity =
           "schema=gufo-text-continuation-v2\nmodel_kind=mistral5\n"
           "artifact_id=" +
-          artifact_fingerprint + "\nstate_abi=" + std::string(kStateAbi) +
+          artifact_fingerprint + "\nstate_abi=" + state_abi_ +
           "\ntokenizer=tekken-v15\nchat_template=mistral-v15\n"
           "context_tokens=" +
           std::to_string(context_) + '\n';
@@ -227,7 +237,7 @@ public:
   TextRunnerDescriptor Descriptor() const override {
     return {
         .model_id = "mistral-5-nano",
-        .state_abi = std::string(kStateAbi),
+        .state_abi = state_abi_,
         .max_context = context_,
         .capabilities =
             {
@@ -235,6 +245,8 @@ public:
                 .incremental_prefill = true,
                 .final_token_advance_required = true,
                 .incremental_text_is_exact = true,
+                // Drafts with --speculative mtp (DecodeStep).
+                .multi_token_decode = drafts_ > 0,
                 .prefix_reuse = true,
                 .partial_prefill_retention = true,
             },
@@ -493,6 +505,92 @@ public:
     s.logits_ready = true;
   }
 
+  /// With the MTP module: the token sampled from the frontier (the anchor),
+  /// the MTP's drafts after it, one decode pass over both, and every draft
+  /// the sampler draws again from the pass's logits, up to the first it
+  /// draws differently (whose draw becomes the next step's token). The
+  /// result has the distribution of one-token steps.
+  TextDecodeStep DecodeStep(TextRunnerState& state, std::size_t max_tokens,
+                            sampling::SamplerState& sampler) const override {
+    if (drafts_ == 0)
+      return TextModelRunner::DecodeStep(state, max_tokens, sampler);
+    auto& s = Get(state);
+    TextDecodeStep step;
+    if (max_tokens == 0)
+      return step;
+    sampling::SamplerState work = sampler;
+    TextDecodeSelection anchor = SelectNext(state, work);
+    if (anchor.stop) {
+      step.stop = true;
+      step.terminal_logprobs = std::move(anchor.logprobs);
+      sampler.CopyDrawStateFrom(work);
+      return step;
+    }
+    const std::size_t position = s.session->Position();
+    const std::size_t room = std::min<std::size_t>(
+        {max_tokens - 1, drafts_, context_ - position - 1});
+    const auto first = static_cast<std::int32_t>(anchor.token);
+    std::string error;
+    if (room == 0) {
+      step.selections.push_back(std::move(anchor));
+      Advance(state, static_cast<TextRunnerToken>(first));
+      sampler.CopyDrawStateFrom(work);
+      return step;
+    }
+    std::vector<std::int32_t> tokens(1 + room);
+    tokens[0] = first;
+    std::size_t drafted = 0;
+    if (!s.session->Draft(first, std::span(tokens).subspan(1),
+                          kMtpMinConfidence, &drafted, &error))
+      throw std::runtime_error("Mistral 5 MTP draft failed: " + error);
+    tokens.resize(1 + drafted);
+    work.Accept(anchor.token);
+    step.selections.push_back(std::move(anchor));
+    s.logits_ready = false;
+    if (!s.session->Verify(tokens, &error))
+      throw std::runtime_error("Mistral 5 verify failed: " + error);
+    std::size_t kept = 1;
+    try {
+      for (std::size_t i = 1; i < tokens.size(); ++i) {
+        // s.logits: the logits after token i - 1.
+        if (!s.session->ReadVerifyLogits(i - 1, s.logits, &error))
+          throw std::runtime_error("Mistral 5 verify read failed: " + error);
+        const auto token = work.Sample(s.logits);
+        if (static_cast<std::int32_t>(token) != tokens[i]) {
+          work.DeferSample(token);
+          break;
+        }
+        auto logprobs = sampling::CollectLogprobs(s.logits, token,
+                                                  sampler.config().logprobs);
+        if (s.stop_at_eos() && (static_cast<TokenId>(token) == eos_ ||
+                                static_cast<TokenId>(token) == grammar_stop_)) {
+          step.stop = true;
+          step.terminal_logprobs = std::move(logprobs);
+          break;
+        }
+        work.Accept(token);
+        step.selections.push_back({.stop = false,
+                                   .token = token,
+                                   .piece = Piece(token),
+                                   .logprobs = std::move(logprobs)});
+        ++kept;
+      }
+    } catch (...) {
+      // The pass stays whole: the state holds every token of it.
+      static_cast<void>(s.session->Keep(tokens.size()));
+      throw;
+    }
+    if (!s.session->Keep(kept, &error))
+      throw std::runtime_error("Mistral 5 keep failed: " + error);
+    // s.logits holds the frontier's unless every draft was kept.
+    s.logits_ready = kept < tokens.size();
+    sampler.CopyDrawStateFrom(work);
+    step.draft_rounds = 1;
+    step.draft_tokens = drafted;
+    step.draft_accepted_tokens = kept - 1;
+    return step;
+  }
+
   std::size_t CheckpointPosition(const TextRunnerState& state) const override {
     return Get(state).session->Position();
   }
@@ -678,6 +776,9 @@ private:
   std::size_t image_rows_bytes_{0};
   std::shared_ptr<const Tekken> tokenizer_;
   std::uint32_t context_;
+  /// MTP drafts per step; 0 without --speculative mtp.
+  std::uint32_t drafts_;
+  std::string state_abi_;
   std::size_t vocabulary_;
   TokenId bos_;
   TokenId eos_;
@@ -695,8 +796,33 @@ std::shared_ptr<ext::TextModelRunner> CreateMistral5TextRunner(
       *error = std::move(message);
     return std::shared_ptr<ext::TextModelRunner>{};
   };
-  if (options.speculative.backend != ext::TextSpeculativeBackend::kDisabled)
-    return fail("Mistral 5 Nano has no speculative decoding yet");
+  // Drafts come from the checkpoint's MTP module (--speculative mtp).
+  const bool mtp =
+      options.speculative.backend == ext::TextSpeculativeBackend::kMtp;
+  if (options.speculative.backend != ext::TextSpeculativeBackend::kDisabled &&
+      !mtp)
+    return fail(
+        "Mistral 5 Nano drafts with its own MTP module: use --speculative mtp");
+  if (mtp && !options.speculative.draft_model_path.empty())
+    return fail(
+        "Mistral 5 Nano's MTP module is part of its checkpoint; "
+        "--speculative mtp takes no draft model");
+  std::uint32_t drafts = 0;
+  if (mtp) {
+    std::int64_t wanted = options.speculative.max_draft_tokens > 0
+                              ? options.speculative.max_draft_tokens
+                              : kDefaultMtpDrafts;
+    if (const auto* given = ext::FindOption<std::int64_t>(
+            options.provider_options, "--mtp-drafts"))
+      wanted = *given;
+    if (wanted < 1 || wanted >= static_cast<std::int64_t>(kMaxPassTokens))
+      return fail("--mtp-drafts must be 1 to " +
+                  std::to_string(kMaxPassTokens - 1));
+    drafts = static_cast<std::uint32_t>(wanted);
+  } else if (ext::FindOption<std::int64_t>(options.provider_options,
+                                           "--mtp-drafts") != nullptr) {
+    return fail("--mtp-drafts needs --speculative mtp");
+  }
   // The vision encoder is part of the checkpoint: --mmproj may name only
   // the model itself (or a file of it), as clients that ask for vision by
   // that option do.
@@ -737,6 +863,7 @@ std::shared_ptr<ext::TextModelRunner> CreateMistral5TextRunner(
   model_options.max_context = context;
   model_options.vision =
       config->vision.has_value() && !(no_vision != nullptr && *no_vision);
+  model_options.mtp_drafts = drafts;
   auto model = Model::Load(options.model_path, model_options, error);
   if (!model)
     return nullptr;

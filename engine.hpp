@@ -1,6 +1,8 @@
 #ifndef GUFO_MODELS_MISTRAL5_ENGINE_HPP_
 #define GUFO_MODELS_MISTRAL5_ENGINE_HPP_
 
+#include <hip/hip_runtime.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -31,6 +33,16 @@ enum class ContinuationTensor : std::uint8_t {
   kKvScales,     ///< F32 rows [context][kKvRowScales]
   kIndex,        ///< E4M3 rows [context][index dim]: indexer keys
   kIndexScales,  ///< F32 rows [context]
+  /// The MTP module's attention caches (layer 0), as kKv .. kIndexScales.
+  /// Row i holds the input (h_i, t_{i+1}), so they have one row less than
+  /// the trunk's (Session::MtpRows()).
+  kMtpKv,
+  kMtpKvScales,
+  kMtpIndex,
+  kMtpIndexScales,
+  /// BF16 [hidden]: the trunk's final-normed hidden of the frontier's last
+  /// token, the MTP's input for the next row.
+  kMtpHidden,
 };
 
 /// Tokens of a decode pass (vector products, bit-identical for 1 to 8
@@ -56,6 +68,9 @@ struct ModelOptions {
   std::uint32_t index_top_k = 0;
   /// Uploads the vision encoder and projector too (Model::vision()).
   bool vision = false;
+  /// Most tokens Session::Draft proposes per round; 0 leaves the MTP module
+  /// out. At most kMaxPassTokens - 1 (a verify pass is one decode pass).
+  std::uint32_t mtp_drafts = 0;
 };
 
 /// Device rows that replace the token embeddings of the `count` positions
@@ -89,6 +104,10 @@ public:
   [[nodiscard]] const Config& config() const noexcept { return config_; }
   [[nodiscard]] std::uint32_t MaxContext() const noexcept {
     return options_.max_context;
+  }
+  /// ModelOptions::mtp_drafts: 0 without the MTP module.
+  [[nodiscard]] std::uint32_t MtpDrafts() const noexcept {
+    return options_.mtp_drafts;
   }
   /// The vision encoder and projector; null unless ModelOptions::vision.
   [[nodiscard]] const rocm::DeviceVision* vision() const noexcept {
@@ -136,6 +155,41 @@ public:
   /// The frontier's logits, as the last Append (or a restore) left them.
   [[nodiscard]] bool ReadLogits(std::span<float> logits,
                                 std::string* error = nullptr) const;
+
+  // Speculative decoding with the MTP module (Model::MtpDrafts() > 0). With
+  // it every Append also writes the MTP's cache rows of the appended tokens
+  // (spec model.md 9; their keys and values only) and keeps the frontier's
+  // hidden: the MTP rows cover every token but the last.
+
+  /// Proposes up to drafts.size() tokens after the frontier, which `anchor`
+  /// (the token sampled from the frontier's logits) is about to extend: the
+  /// MTP chain from the trunk's hidden of the frontier's last token, each
+  /// draft the argmax of its row (MXFP8 head). With `min_confidence` > 0
+  /// the chain stops after the draft that brings the product of the drafts'
+  /// probabilities (softmax of their rows) below it. `*drafted` receives
+  /// the number proposed, at least one. Writes MTP rows from the frontier's
+  /// last position on; only the anchor's stays. `logits` (tests) receives
+  /// every row's logits, [drafts][vocab].
+  [[nodiscard]] bool Draft(std::int32_t anchor, std::span<std::int32_t> drafts,
+                           float min_confidence, std::size_t* drafted,
+                           std::string* error = nullptr,
+                           std::vector<float>* logits = nullptr);
+  /// Appends `tokens` (the anchor and drafts, at most MtpDrafts() + 1) as one
+  /// decode pass that keeps every position's logits and each token's GDP
+  /// state; Keep must follow before any other work.
+  [[nodiscard]] bool Verify(std::span<const std::int32_t> tokens,
+                            std::string* error = nullptr);
+  /// The logits after token `row` of the last Verify.
+  [[nodiscard]] bool ReadVerifyLogits(std::size_t row, std::span<float> logits,
+                                      std::string* error = nullptr) const;
+  /// Keeps the first `kept` (>= 1) tokens of the last Verify and drops the
+  /// rest: the frontier, its logits, GDP states and hidden as if only those
+  /// had been appended.
+  [[nodiscard]] bool Keep(std::size_t kept, std::string* error = nullptr);
+  /// Rows of the MTP's caches (one less than the trunk's positions).
+  [[nodiscard]] std::uint32_t MtpRows() const noexcept {
+    return position_ > 0 ? position_ - 1 : 0;
+  }
   /// Back to position zero with empty caches and zero states.
   [[nodiscard]] bool Reset(std::string* error = nullptr);
 
@@ -156,7 +210,10 @@ public:
                                        std::uint32_t layer = 0) const;
   /// Between these the adapter writes every tensor through ContinuationData;
   /// the session refuses work until FinishRestore sets its position.
-  void BeginRestore() noexcept { coherent_ = false; }
+  void BeginRestore() noexcept {
+    coherent_ = false;
+    verify_tokens_ = 0;
+  }
   void FinishRestore(std::uint32_t position) noexcept {
     position_ = position;
     coherent_ = true;
@@ -184,9 +241,22 @@ public:
 private:
   friend class Model;
   Session() = default;
+  /// `all_logits`: every token's logits (Verify); `snapshots`: every
+  /// token's GDP state (Verify).
   bool RunPass(std::span<const std::int32_t> tokens,
                std::span<const InputRows> inputs, bool want_logits,
-               std::string* error);
+               bool all_logits, bool snapshots, std::string* error);
+  /// MTP rows `row` .. `row + count` from `tokens` (device) and `hiddens`
+  /// (device BF16 [count][hidden]); inputs as RunPass's, relative to these
+  /// rows. Only keys and values, unless `argmax` is given: then the whole
+  /// block for the last row, its normed output and logits, and their argmax
+  /// into `*argmax` and its probability into `*prob` (device).
+  hipError_t MtpRows(const std::int32_t* tokens, const std::uint16_t* hiddens,
+                     int count, int row, std::span<const InputRows> inputs,
+                     std::int32_t* argmax, float* prob);
+  /// The continuation hooks for trunk rows [first, end) and the MTP rows
+  /// a pass over them writes.
+  void WriteHooks(std::uint32_t first, std::uint32_t end);
   /// Per block: whether a pass of `tokens` from the current position yields
   /// after it (SetPrefillYield); empty when it runs whole.
   [[nodiscard]] std::vector<bool> YieldPoints(std::size_t tokens) const;
@@ -200,6 +270,8 @@ private:
   std::function<void()> yield_;
   bool coherent_{true};
   bool trace_{false};
+  std::uint32_t verify_start_{0};
+  std::uint32_t verify_tokens_{0};         ///< 0: no Verify awaits its Keep
   std::vector<std::uint16_t> trace_rows_;  ///< BF16, as ReadTrace orders it
 };
 

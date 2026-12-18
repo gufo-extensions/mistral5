@@ -8,8 +8,9 @@
 
 namespace gufo::models::mistral5 {
 
-ContinuationLayout::ContinuationLayout(const Config& c, std::uint32_t context)
-    : context_(context) {
+ContinuationLayout::ContinuationLayout(const Config& c, std::uint32_t context,
+                                       bool mtp)
+    : mtp_(mtp), context_(context) {
   if (context == 0 || c.blocks.empty() || c.vocab_size == 0)
     throw std::invalid_argument("invalid Mistral 5 continuation geometry");
   const auto add = [&](ContinuationPart part, ContinuationTensor tensor,
@@ -52,6 +53,18 @@ ContinuationLayout::ContinuationLayout(const Config& c, std::uint32_t context)
       ++attention;
     }
   }
+  if (mtp) {
+    add(ContinuationPart::kMtpRows, ContinuationTensor::kMtpKv,
+        rocm::kKvRowBytes, 0);
+    add(ContinuationPart::kMtpRows, ContinuationTensor::kMtpKvScales,
+        rocm::kKvRowScales * sizeof(float), 0);
+    add(ContinuationPart::kMtpRows, ContinuationTensor::kMtpIndex,
+        rocm::kIndexDim, 0);
+    add(ContinuationPart::kMtpRows, ContinuationTensor::kMtpIndexScales,
+        sizeof(float), 0);
+    add(ContinuationPart::kMtpHidden, ContinuationTensor::kMtpHidden, 0,
+        std::size_t{c.hidden_size} * 2);
+  }
 }
 
 std::vector<cache::ComponentPosition> ContinuationLayout::Positions(
@@ -60,8 +73,13 @@ std::vector<cache::ComponentPosition> ContinuationLayout::Positions(
     throw std::invalid_argument("invalid Mistral 5 continuation frontier");
   std::vector<cache::ComponentPosition> positions;
   positions.reserve(components_.size());
+  // MTP row i holds the input (h_i, t_{i+1}): one row less.
   for (const auto& component : components_)
-    positions.push_back({component.descriptor.id, position});
+    positions.push_back(
+        {component.descriptor.id,
+         component.part == ContinuationPart::kMtpRows && position > 0
+             ? position - 1
+             : position});
   return positions;
 }
 
