@@ -69,8 +69,6 @@ inline constexpr int kSkinnyRows = 16;
 /// Reduction columns per step; matrices need a multiple of it.
 inline constexpr int kProductStep = 64;
 
-enum class WeightFormat { kBf16, kMxfp8, kMxfp4 };
-
 /// Bytes from one weight row to the next for rows of `row_bytes` bytes (a
 /// multiple of 16). A decode wave reads sixteen rows at once, and on Strix
 /// Halo rows a multiple of 1 KiB apart put those reads on few memory
@@ -104,8 +102,31 @@ struct ProductScratch {
 /// out = x W^T for any number of rows.
 hipError_t ProductBf16(const Bf16Matrix& w, const ProductArgs& args,
                        const ProductScratch& scratch, hipStream_t stream);
+hipError_t ProductDense(const DenseMatrix& w, const ProductArgs& args,
+                        const ProductScratch& scratch, hipStream_t stream);
 hipError_t ProductMxfp8(const Mxfp8Matrix& w, const ProductArgs& args,
                         const ProductScratch& scratch, hipStream_t stream);
+inline hipError_t Product(const Bf16Matrix& w, const ProductArgs& args,
+                          const ProductScratch& scratch, hipStream_t stream) {
+  return ProductBf16(w, args, scratch, stream);
+}
+inline hipError_t Product(const DenseMatrix& w, const ProductArgs& args,
+                          const ProductScratch& scratch, hipStream_t stream) {
+  return ProductDense(w, args, scratch, stream);
+}
+inline hipError_t Product(const Mxfp8Matrix& w, const ProductArgs& args,
+                          const ProductScratch& scratch, hipStream_t stream) {
+  return ProductMxfp8(w, args, scratch, stream);
+}
+[[nodiscard]] inline WeightFormat FormatOf(const Bf16Matrix&) {
+  return WeightFormat::kBf16;
+}
+[[nodiscard]] inline WeightFormat FormatOf(const DenseMatrix& w) {
+  return w.format;
+}
+[[nodiscard]] inline WeightFormat FormatOf(const Mxfp8Matrix&) {
+  return WeightFormat::kMxfp8;
+}
 
 /// The routed experts. Up to
 /// kSkinnyExpertTokens tokens one decode launch per matrix covers every

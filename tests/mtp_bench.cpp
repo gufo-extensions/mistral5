@@ -1,7 +1,7 @@
 // MTP drafting on the GPU: speed and acceptance, greedy.
 //
 //   mistral5_mtp_bench MODEL_DIR [--drafts N] [--confidence C] [--tokens T]
-//                      [--effort E]
+//                      [--effort E] [--weights mxint8|bf16]
 //
 // Each built-in chat prompt (reasoning effort E, default high) is prefilled
 // and decoded T tokens (default 256) one token per pass, then again
@@ -181,7 +181,8 @@ bool RunPrompt(m5::Model& model, m5::Session& session,
 int main(int argc, char** argv) {
   if (argc < 2) {
     std::cerr << "usage: mistral5_mtp_bench MODEL_DIR [--drafts N] "
-                 "[--confidence C] [--tokens T] [--effort low|high|max]\n";
+                 "[--confidence C] [--tokens T] [--effort low|high|max] "
+                 "[--weights mxint8|bf16]\n";
     return 2;
   }
   const std::string model_dir = argv[1];
@@ -189,6 +190,7 @@ int main(int argc, char** argv) {
   std::size_t tokens = 256;
   std::string effort = "high";
   float confidence = 0.0F;
+  bool bf16_weights = false;
   for (int i = 2; i + 1 < argc; i += 2) {
     const std::string flag = argv[i];
     if (flag == "--drafts")
@@ -199,6 +201,9 @@ int main(int argc, char** argv) {
       tokens = std::stoul(argv[i + 1]);
     else if (flag == "--effort")
       effort = argv[i + 1];
+    else if (flag == "--weights" && (std::string(argv[i + 1]) == "bf16" ||
+                                     std::string(argv[i + 1]) == "mxint8"))
+      bf16_weights = std::string(argv[i + 1]) == "bf16";
     else {
       std::cerr << "unknown option " << flag << "\n";
       return 2;
@@ -212,7 +217,9 @@ int main(int argc, char** argv) {
     return 1;
   }
   auto model = m5::Model::Load(
-      model_dir, {.max_context = 8192, .mtp_drafts = drafts}, &error);
+      model_dir,
+      {.max_context = 8192, .mtp_drafts = drafts, .bf16_weights = bf16_weights},
+      &error);
   if (!model) {
     std::cerr << "load failed: " << error << "\n";
     return 1;

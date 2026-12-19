@@ -35,13 +35,13 @@
   "referenceName": "llama.cpp",
   "rows": {
     "16K prefix, pp4096 + tg128": {
-      "command": "gufo serve --port 49257 --sessions 1 llm --model 9cd610c3f4de49ebdaed5ca745acee74757713d6 --context 131072 --served-model-name bench --think off --max-pending-per-client 8",
-      "gib": 58.16,
+      "command": "gufo serve --port 38935 --sessions 1 llm --model 9cd610c3f4de49ebdaed5ca745acee74757713d6 --context 131072 --served-model-name bench --think off --max-pending-per-client 8",
+      "gib": 59.56,
       "idle_gib": 0.0
     },
     "pp2048 + tg128": {
-      "command": "gufo serve --port 49257 --sessions 1 llm --model 9cd610c3f4de49ebdaed5ca745acee74757713d6 --context 131072 --served-model-name bench --think off --max-pending-per-client 8",
-      "gib": 57.54,
+      "command": "gufo serve --port 38935 --sessions 1 llm --model 9cd610c3f4de49ebdaed5ca745acee74757713d6 --context 131072 --served-model-name bench --think off --max-pending-per-client 8",
+      "gib": 58.93,
       "idle_gib": 0.0
     }
   },
@@ -51,7 +51,7 @@
       "gufo",
       "serve",
       "--port",
-      "49257",
+      "38935",
       "--sessions",
       "1",
       "llm",
@@ -70,7 +70,7 @@
   "source": {
     "buildMode": "nix-release",
     "dirty": true,
-    "revision": "06aea4c2a05a199eb053e10a14ec6ee4b858673f"
+    "revision": "b4ffa663343bc76d565d554a91a4985e8fe005e7"
   },
   "table": "memory",
   "target": "gufo"

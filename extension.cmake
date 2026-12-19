@@ -256,8 +256,13 @@ gufo_extension_target(
 if(TARGET mistral5_forward_test)
   target_compile_definitions(mistral5_forward_test PRIVATE
     GUFO_MISTRAL5_FORWARD_GOLDEN="${_gufo_mistral5_fixtures}/forward_golden.json")
-  add_test(NAME mistral5.forward COMMAND mistral5_forward_test)
-  set_tests_properties(mistral5.forward PROPERTIES
+  # With the reference's BF16 matrices, and with their MXINT8 copies (the
+  # default weights).
+  add_test(NAME mistral5.forward
+    COMMAND mistral5_forward_test --weights bf16)
+  add_test(NAME mistral5.forward_mxint8
+    COMMAND mistral5_forward_test --weights mxint8)
+  set_tests_properties(mistral5.forward mistral5.forward_mxint8 PROPERTIES
     LABELS "mistral5;hip;gpu;gfx1151;external-model"
     SKIP_RETURN_CODE 77)
 endif()
@@ -312,4 +317,21 @@ gufo_extension_target(
 )
 if(TARGET mistral5_mtp_bench)
   set_target_properties(mistral5_mtp_bench PROPERTIES EXCLUDE_FROM_ALL ON)
+endif()
+
+# The MXINT8 weights against the BF16 weights over texts (KL divergence,
+# top-1 agreement, perplexity), built on request.
+gufo_extension_target(
+  NAME mistral5_weights_probe
+  SOURCES
+    tests/weights_probe.cpp
+  LINK_LIBRARIES
+    gufo_mistral5_hip
+    gufo_mistral5
+    gufo_ext_runtime
+    hip::host
+    ${_gufo_mistral5_test_libs}
+)
+if(TARGET mistral5_weights_probe)
+  set_target_properties(mistral5_weights_probe PROPERTIES EXCLUDE_FROM_ALL ON)
 endif()

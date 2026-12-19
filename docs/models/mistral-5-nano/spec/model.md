@@ -637,10 +637,11 @@ CPU reference (`Mtp` there), and its fixture drives `mistral5.forward`.
 - **Drafting.** From the frontier's readout and the sampled token (the
   anchor) the module runs one row per step. A step's attention sees the
   rows before it, including this round's draft rows; the verify pass
-  overwrites those with the trunk's readouts. Each draft is the argmax of an
-  MXFP8 copy of the shared head (its own block scales, the smallest power of
-  two that keeps a block of 32 within E4M3's 448), half the BF16 head's
-  1.6 GB per step; the verify pass judges every draft with the BF16 head.
+  overwrites those with the trunk's readouts. Each draft is the argmax of
+  the shared head as the trunk holds it: the MXINT8 copy by default, the
+  verify pass judging with the same head. With BF16 weights the drafts read
+  an MXINT8 copy of the BF16 head (0.8 instead of 1.6 GB per step), and the
+  verify pass judges every draft with the BF16 head.
   A round stops after the draft that brings the product of the drafts'
   softmax probabilities below 0.7.
 - **Verification.** The anchor and the drafts run as one trunk pass, with

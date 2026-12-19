@@ -42,48 +42,98 @@ __global__ __launch_bounds__(kThreads) void ReplaceStreamRowsKernel(
   }
 }
 
+/// Four BF16 values (8 bytes) as floats, and back.
+__device__ __forceinline__ void LoadBf16x4(const std::uint16_t* p, float* v) {
+  const uint2 w = *reinterpret_cast<const uint2*>(p);
+  v[0] = Bf16Lo(w.x);
+  v[1] = Bf16Hi(w.x);
+  v[2] = Bf16Lo(w.y);
+  v[3] = Bf16Hi(w.y);
+}
+__device__ __forceinline__ void StoreBf16x4(std::uint16_t* p, const float* v) {
+  uint2 w;
+  w.x = static_cast<std::uint32_t>(F32ToBf16(v[0])) |
+        (static_cast<std::uint32_t>(F32ToBf16(v[1])) << 16);
+  w.y = static_cast<std::uint32_t>(F32ToBf16(v[2])) |
+        (static_cast<std::uint32_t>(F32ToBf16(v[3])) << 16);
+  *reinterpret_cast<uint2*>(p) = w;
+}
+
+/// One block per row (hidden a multiple of 4): the mix of the three streams
+/// four columns per thread, the sum of squares per thread over columns tid,
+/// tid + kThreads, ... from LDS.
 __global__ __launch_bounds__(kThreads) void ReadNormKernel(
     const std::uint16_t* __restrict__ streams, ConnectionFactors f,
     const float* __restrict__ weight, std::uint16_t* out, int hidden,
     float eps) {
-  __shared__ float x[kMaxWidth];
+  __shared__ __attribute__((aligned(16))) float x[kMaxWidth];
   __shared__ float scratch[kThreads / kWave];
   const int t = blockIdx.x;
   const std::uint16_t* s = streams + static_cast<std::size_t>(t) * 3 * hidden;
-  float ss = 0.0F;
-  for (int h = threadIdx.x; h < hidden; h += kThreads) {
-    float mix = __fmul_rn(f.read[0], Bf16ToF32(s[h]));
-    mix = __fadd_rn(mix, __fmul_rn(f.read[1], Bf16ToF32(s[hidden + h])));
-    mix = __fadd_rn(mix, __fmul_rn(f.read[2], Bf16ToF32(s[2 * hidden + h])));
-    const float v = RoundBf16(mix);
-    x[h] = v;
-    ss = fmaf(v, v, ss);
+  for (int h = 4 * threadIdx.x; h < hidden; h += 4 * kThreads) {
+    float a[4];
+    float b[4];
+    float c[4];
+    LoadBf16x4(s + h, a);
+    LoadBf16x4(s + hidden + h, b);
+    LoadBf16x4(s + 2 * hidden + h, c);
+    float4 v;
+    float* vv = &v.x;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      float mix = __fmul_rn(f.read[0], a[i]);
+      mix = __fadd_rn(mix, __fmul_rn(f.read[1], b[i]));
+      mix = __fadd_rn(mix, __fmul_rn(f.read[2], c[i]));
+      vv[i] = RoundBf16(mix);
+    }
+    *reinterpret_cast<float4*>(x + h) = v;
   }
+  __syncthreads();
+  float ss = 0.0F;
+  for (int h = threadIdx.x; h < hidden; h += kThreads)
+    ss = fmaf(x[h], x[h], ss);
   const float total = BlockSum(ss, scratch, kThreads);
   const float var = __fdiv_rn(total, static_cast<float>(hidden));
   const float inv = __fdiv_rn(1.0F, sqrtf(__fadd_rn(var, eps)));
   std::uint16_t* o = out + static_cast<std::size_t>(t) * hidden;
-  for (int h = threadIdx.x; h < hidden; h += kThreads)
-    o[h] = F32ToBf16(__fmul_rn(__fmul_rn(x[h], inv), weight[h]));
+  for (int h = 4 * threadIdx.x; h < hidden; h += 4 * kThreads) {
+    const float4 xv = *reinterpret_cast<const float4*>(x + h);
+    const float r[4] = {__fmul_rn(__fmul_rn(xv.x, inv), weight[h]),
+                        __fmul_rn(__fmul_rn(xv.y, inv), weight[h + 1]),
+                        __fmul_rn(__fmul_rn(xv.z, inv), weight[h + 2]),
+                        __fmul_rn(__fmul_rn(xv.w, inv), weight[h + 3])};
+    StoreBf16x4(o + h, r);
+  }
 }
 
+/// Four columns per thread (hidden a multiple of 4).
 __global__ __launch_bounds__(kThreads) void WriteStreamsKernel(
     std::uint16_t* streams, const std::uint16_t* __restrict__ u1,
     const std::uint16_t* __restrict__ u2, ConnectionFactors f, int hidden) {
   const int t = blockIdx.y;
-  const int h = blockIdx.x * kThreads + threadIdx.x;
+  const int h = 4 * (blockIdx.x * kThreads + threadIdx.x);
   if (h >= hidden)
     return;
   const std::size_t row = static_cast<std::size_t>(t) * hidden + h;
-  float u = Bf16ToF32(u1[row]);
-  if (u2 != nullptr)
-    u = __fadd_rn(u, Bf16ToF32(u2[row]));
+  float u[4];
+  LoadBf16x4(u1 + row, u);
+  if (u2 != nullptr) {
+    float u_2[4];
+    LoadBf16x4(u2 + row, u_2);
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+      u[i] = __fadd_rn(u[i], u_2[i]);
+  }
   std::uint16_t* s = streams + static_cast<std::size_t>(t) * 3 * hidden + h;
 #pragma unroll
   for (int k = 0; k < 3; ++k) {
-    const float old = Bf16ToF32(s[k * hidden]);
-    s[k * hidden] =
-        F32ToBf16(__fadd_rn(__fmul_rn(old, f.rho[k]), __fmul_rn(u, f.omega[k])));
+    float old[4];
+    LoadBf16x4(s + k * hidden, old);
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+      old[i] = __fadd_rn(__fmul_rn(old[i], f.rho[k]),
+                         __fmul_rn(u[i], f.omega[k]));
+    StoreBf16x4(s + k * hidden, old);
   }
 }
 
@@ -282,23 +332,149 @@ static_assert(1 + 2 * kGdpSteps + 1 <= kGdpPrepFloats &&
               (1 + kGdpSteps) * kGdpKeyDim == 2 * kThreads &&
               kGdpSteps * kGdpValueDim / 2 <= kThreads);
 
+/// Tokens per thread of GdpConvTokensKernel, and the pass length from which
+/// GdpConv uses it (passes without snapshots).
+constexpr int kGdpConvGroup = 64;
+
+/// GdpConvKernel's outputs with the tokens split into groups of
+/// kGdpConvGroup (blockIdx.y): a thread starts from the three inputs before
+/// its group (the window for the first). Leaves the window as it is.
+__global__ __launch_bounds__(kThreads) void GdpConvTokensKernel(
+    const std::uint16_t* __restrict__ proj, const float* __restrict__ weight,
+    const std::uint16_t* __restrict__ state, std::uint16_t* out, int tokens) {
+  const int c = blockIdx.x * kThreads + threadIdx.x;
+  if (c >= kGdpChannels)
+    return;
+  const int t0 = static_cast<int>(blockIdx.y) * kGdpConvGroup;
+  const int t1 = min(tokens, t0 + kGdpConvGroup);
+  const auto input = [&](int t) {
+    return t >= 0 ? proj[static_cast<std::size_t>(t) * kGdpProj + c]
+                  : state[(kGdpConv - 1 + t) * kGdpChannels + c];
+  };
+  const float w0 = weight[c * 4 + 0];
+  const float w1 = weight[c * 4 + 1];
+  const float w2 = weight[c * 4 + 2];
+  const float w3 = weight[c * 4 + 3];
+  std::uint16_t h0 = input(t0 - 3);
+  std::uint16_t h1 = input(t0 - 2);
+  std::uint16_t h2 = input(t0 - 1);
+  for (int t = t0; t < t1; ++t) {
+    const std::uint16_t xc = proj[static_cast<std::size_t>(t) * kGdpProj + c];
+    float acc = __fmul_rn(Bf16ToF32(h0), w0);
+    acc = __fadd_rn(acc, __fmul_rn(Bf16ToF32(h1), w1));
+    acc = __fadd_rn(acc, __fmul_rn(Bf16ToF32(h2), w2));
+    acc = __fadd_rn(acc, __fmul_rn(Bf16ToF32(xc), w3));
+    out[static_cast<std::size_t>(t) * kGdpChannels + c] =
+        F32ToBf16(__fdiv_rn(acc, __fadd_rn(1.0F, expf(-acc))));
+    h0 = h1;
+    h1 = h2;
+    h2 = xc;
+  }
+}
+
+/// The window after GdpConvTokensKernel: the last three inputs (tokens >= 3).
+__global__ __launch_bounds__(kThreads) void GdpConvWindowKernel(
+    const std::uint16_t* __restrict__ proj, std::uint16_t* state, int tokens) {
+  const int c = blockIdx.x * kThreads + threadIdx.x;
+  if (c >= kGdpChannels)
+    return;
+#pragma unroll
+  for (int i = 0; i < kGdpConv - 1; ++i)
+    state[i * kGdpChannels + c] =
+        proj[static_cast<std::size_t>(tokens - (kGdpConv - 1) + i) * kGdpProj +
+             c];
+}
+
+/// Tokens whose inputs the recurrence stages in LDS at a time.
+constexpr int kGdpChunk = 8;
+/// From this many tokens on, phase 1 of the recurrence runs as its own kernel
+/// over all tokens (GdpPrepKernel) instead of in the one block per head.
+constexpr int kGdpPrepParallel = 32;
+/// Staged q and keys: each 32-column group is followed by 4 floats of padding,
+/// so that the four lanes of a state row, which read their groups at once,
+/// hit different LDS banks.
+constexpr int kGdpGroupStride = kGdpKeyDim / 4 + 4;
+constexpr int kGdpVectorStride = 4 * kGdpGroupStride;
+
+/// Phase 1 for one token, head and vector (0 = q, 1.. = keys), by one wave:
+/// 1 / |x| into `prep`.
+__device__ __forceinline__ void GdpPrepNorm(const GdpArgs& a, int t, int h,
+                                            int j, int lane) {
+  const std::uint16_t* y =
+      a.conv_out + static_cast<std::size_t>(t) * kGdpChannels +
+      (j == 0 ? h * kGdpKeyDim : kGdpQ + (h * kGdpSteps + j - 1) * kGdpKeyDim);
+  float ss = 0.0F;
+  for (int d = lane; d < kGdpKeyDim; d += kWave) {
+    const float x = Bf16ToF32(y[d]);
+    ss = fmaf(x, x, ss);
+  }
+  ss = WaveSum(ss);
+  if (lane == 0)
+    a.prep[(static_cast<std::size_t>(t) * kGdpHeads + h) * kGdpPrepFloats + j] =
+        __fdiv_rn(1.0F, sqrtf(__fadd_rn(ss, 1e-6F)));
+}
+
+/// Phase 1 for one token and head: beta j (j < kGdpSteps) or the decay
+/// (j == kGdpSteps) into `prep`.
+__device__ __forceinline__ void GdpPrepCoef(const GdpArgs& a, int t, int h,
+                                            int j) {
+  const std::uint16_t* p = a.proj + static_cast<std::size_t>(t) * kGdpProj;
+  float value;
+  if (j < kGdpSteps) {
+    const float b = Bf16ToF32(p[kGdpBeta + h * kGdpSteps + j]);
+    value = __fdiv_rn(1.0F, __fadd_rn(1.0F, expf(-b)));
+  } else {
+    const float xg = __fadd_rn(Bf16ToF32(p[kGdpDecay + h]), a.dt_bias[h]);
+    const float sp = xg > 20.0F ? xg : log1pf(expf(xg));
+    value = expf(__fmul_rn(-expf(a.a_log[h]), sp));
+  }
+  a.prep[(static_cast<std::size_t>(t) * kGdpHeads + h) * kGdpPrepFloats +
+         1 + kGdpSteps + j] = value;
+}
+
+/// Phase 1 of the recurrence for one token per block, every head.
+__global__ __launch_bounds__(kThreads) void GdpPrepKernel(GdpArgs a) {
+  constexpr int kVectors = 1 + kGdpSteps;
+  const int t = blockIdx.x;
+  const int lane = threadIdx.x % kWave;
+  for (int task = threadIdx.x / kWave; task < kGdpHeads * kVectors;
+       task += kThreads / kWave)
+    GdpPrepNorm(a, t, task / kVectors, task % kVectors, lane);
+  for (int i = threadIdx.x; i < kGdpHeads * (kGdpSteps + 1); i += kThreads)
+    GdpPrepCoef(a, t, i / (kGdpSteps + 1), i % (kGdpSteps + 1));
+}
+
+/// Adds lanes l and l ^ 1, then l and l ^ 2 (a sum over each quad, the same
+/// on all four lanes).
+__device__ __forceinline__ float QuadSum(float v) {
+  v += __int_as_float(
+      __builtin_amdgcn_mov_dpp(__float_as_int(v), 0xB1, 0xF, 0xF, false));
+  v += __int_as_float(
+      __builtin_amdgcn_mov_dpp(__float_as_int(v), 0x4E, 0xF, 0xF, false));
+  return v;
+}
+
 /// One block per head, three phases over the tokens of the pass:
 ///  1. for every token at once, the L2 norms of q and the keys, the betas
-///     and the decay (`prep`);
+///     and the decay (`prep`); with kGdpPrepParallel tokens or more,
+///     GdpPrepKernel did this before (`prepared`);
 ///  2. one token at a time, the delta-product update of the state (thread t
 ///     owns state row t / 4, columns (t % 4) * 32 .. +32, in registers) and
-///     the output row (`out`, BF16-rounded); the next token's inputs load
-///     while a token updates the state;
+///     the output row (`out`, BF16-rounded). The inputs of kGdpChunk tokens
+///     (normalized q and keys, values, betas, decay) sit in LDS, one buffer
+///     in use while the next chunk's load from memory; a barrier per chunk;
 ///  3. for every token at once, the gated per-head RMSNorm of the output.
 /// Every token takes the same steps in any pass.
+template <bool prepared>
 __global__ __launch_bounds__(kThreads) void GdpRecurrenceKernel(GdpArgs a) {
   constexpr int kCols = kGdpKeyDim / 4;
   constexpr int kVectors = 1 + kGdpSteps;  // q and the keys
-  // Normalized q (vector 0) and keys, the values, betas and decay; two
-  // tokens: the one being processed and the next.
-  __shared__ float qk[2][kVectors][kGdpKeyDim];
-  __shared__ float v[2][kGdpSteps][kGdpValueDim];
-  __shared__ float coef[2][kGdpSteps + 1];  // betas, alpha
+  // Normalized q (vector 0) and keys, the values, betas and decay of two
+  // chunks: the one being processed and the next.
+  __shared__ __attribute__((aligned(16)))
+  float qk[2][kGdpChunk][kVectors * kGdpVectorStride];
+  __shared__ float v[2][kGdpChunk][kGdpSteps][kGdpValueDim];
+  __shared__ float coef[2][kGdpChunk][kGdpSteps + 1];  // betas, alpha
 
   const int h = blockIdx.x;
   const int tid = threadIdx.x;
@@ -307,89 +483,72 @@ __global__ __launch_bounds__(kThreads) void GdpRecurrenceKernel(GdpArgs a) {
   constexpr int kWaves = kThreads / kWave;
   float* prep = a.prep;
 
-  // Phase 1: wave w takes (token, vector) pairs w, w + kWaves, ...
-  for (int task = wave; task < a.tokens * kVectors; task += kWaves) {
-    const int t = task / kVectors;
-    const int j = task % kVectors;
-    const std::uint16_t* y =
-        a.conv_out + static_cast<std::size_t>(t) * kGdpChannels +
-        (j == 0 ? h * kGdpKeyDim
-                : kGdpQ + (h * kGdpSteps + j - 1) * kGdpKeyDim);
-    float ss = 0.0F;
-    for (int d = lane; d < kGdpKeyDim; d += kWave) {
-      const float x = Bf16ToF32(y[d]);
-      ss = fmaf(x, x, ss);
-    }
-    ss = WaveSum(ss);
-    if (lane == 0)
-      prep[(static_cast<std::size_t>(t) * kGdpHeads + h) * kGdpPrepFloats +
-           j] = __fdiv_rn(1.0F, sqrtf(__fadd_rn(ss, 1e-6F)));
+  if constexpr (!prepared) {
+    // Phase 1: wave w takes (token, vector) pairs w, w + kWaves, ...
+    for (int task = wave; task < a.tokens * kVectors; task += kWaves)
+      GdpPrepNorm(a, task / kVectors, h, task % kVectors, lane);
+    for (int i = tid; i < a.tokens * (kGdpSteps + 1); i += kThreads)
+      GdpPrepCoef(a, i / (kGdpSteps + 1), h, i % (kGdpSteps + 1));
+    __syncthreads();
   }
-  for (int i = tid; i < a.tokens * (kGdpSteps + 1); i += kThreads) {
-    const int t = i / (kGdpSteps + 1);
-    const int j = i % (kGdpSteps + 1);
-    const std::uint16_t* p = a.proj + static_cast<std::size_t>(t) * kGdpProj;
-    float value;
-    if (j < kGdpSteps) {
-      const float b = Bf16ToF32(p[kGdpBeta + h * kGdpSteps + j]);
-      value = __fdiv_rn(1.0F, __fadd_rn(1.0F, expf(-b)));
-    } else {
-      const float xg = __fadd_rn(Bf16ToF32(p[kGdpDecay + h]), a.dt_bias[h]);
-      const float sp = xg > 20.0F ? xg : log1pf(expf(xg));
-      value = expf(__fmul_rn(-expf(a.a_log[h]), sp));
-    }
-    prep[(static_cast<std::size_t>(t) * kGdpHeads + h) * kGdpPrepFloats +
-         kVectors + j] = value;
-  }
-  __syncthreads();
 
-  // Phase 2. A token's raw inputs: thread i holds q|k elements 2i, 2i + 1,
-  // threads below kGdpSteps * kGdpValueDim / 2 two values, threads below
-  // kGdpSteps + 1 a coefficient.
-  std::uint32_t raw_qk = 0;
-  std::uint32_t raw_v = 0;
-  float raw_coef = 0.0F;
-  float raw_norm = 0.0F;
+  // Phase 2. A chunk's raw inputs: per token, thread i holds q|k elements
+  // 2i, 2i + 1 and their vector's norm, threads below kGdpSteps *
+  // kGdpValueDim / 2 two values, threads below kGdpSteps + 1 a coefficient.
+  std::uint32_t raw_qk[kGdpChunk];
+  std::uint32_t raw_v[kGdpChunk];
+  float raw_coef[kGdpChunk];
+  float raw_norm[kGdpChunk];
   const int vector = (2 * tid) / kGdpKeyDim;
-  const auto load = [&](int t) {
-    const std::uint16_t* y = a.conv_out + static_cast<std::size_t>(t) *
-                                              kGdpChannels;
-    const float* pr =
-        prep + (static_cast<std::size_t>(t) * kGdpHeads + h) * kGdpPrepFloats;
-    const int d = (2 * tid) % kGdpKeyDim;
-    raw_qk = *reinterpret_cast<const std::uint32_t*>(
-        y + (vector == 0 ? h * kGdpKeyDim
-                         : kGdpQ + (h * kGdpSteps + vector - 1) * kGdpKeyDim) +
-        d);
-    raw_norm = pr[vector];
-    if (tid < kGdpSteps * kGdpValueDim / 2)
-      raw_v = *reinterpret_cast<const std::uint32_t*>(
-          y + kGdpQ + kGdpK + h * kGdpSteps * kGdpValueDim + 2 * tid);
-    if (tid <= kGdpSteps)
-      raw_coef = pr[kVectors + tid];
+  const int d = (2 * tid) % kGdpKeyDim;
+  const std::size_t qk_offset =
+      vector == 0 ? h * kGdpKeyDim
+                  : kGdpQ + (h * kGdpSteps + vector - 1) * kGdpKeyDim;
+  const bool has_v = tid < kGdpSteps * kGdpValueDim / 2;
+  const auto load = [&](int t0) {
+#pragma unroll
+    for (int i = 0; i < kGdpChunk; ++i) {
+      const int t = min(t0 + i, a.tokens - 1);
+      const std::uint16_t* y =
+          a.conv_out + static_cast<std::size_t>(t) * kGdpChannels;
+      const float* pr = prep + (static_cast<std::size_t>(t) * kGdpHeads + h) *
+                                   kGdpPrepFloats;
+      raw_qk[i] = *reinterpret_cast<const std::uint32_t*>(y + qk_offset + d);
+      raw_norm[i] = pr[vector];
+      if (has_v)
+        raw_v[i] = *reinterpret_cast<const std::uint32_t*>(
+            y + kGdpQ + kGdpK + h * kGdpSteps * kGdpValueDim + 2 * tid);
+      if (tid <= kGdpSteps)
+        raw_coef[i] = pr[kVectors + tid];
+    }
   };
   const auto store = [&](int buffer) {
-    const int d = (2 * tid) % kGdpKeyDim;
-    float x0 = __fmul_rn(Bf16Lo(raw_qk), raw_norm);
-    float x1 = __fmul_rn(Bf16Hi(raw_qk), raw_norm);
-    if (vector == 0) {
-      x0 = __fmul_rn(x0, 0.08838834764831845F);
-      x1 = __fmul_rn(x1, 0.08838834764831845F);
+#pragma unroll
+    for (int i = 0; i < kGdpChunk; ++i) {
+      float x0 = __fmul_rn(Bf16Lo(raw_qk[i]), raw_norm[i]);
+      float x1 = __fmul_rn(Bf16Hi(raw_qk[i]), raw_norm[i]);
+      if (vector == 0) {
+        x0 = __fmul_rn(x0, 0.08838834764831845F);
+        x1 = __fmul_rn(x1, 0.08838834764831845F);
+      }
+      float* dst = qk[buffer][i] + vector * kGdpVectorStride +
+                   (d / kCols) * kGdpGroupStride + d % kCols;
+      dst[0] = x0;
+      dst[1] = x1;
+      if (has_v) {
+        const int j = (2 * tid) / kGdpValueDim;
+        const int e = (2 * tid) % kGdpValueDim;
+        v[buffer][i][j][e] = Bf16Lo(raw_v[i]);
+        v[buffer][i][j][e + 1] = Bf16Hi(raw_v[i]);
+      }
+      if (tid <= kGdpSteps)
+        coef[buffer][i][tid] = raw_coef[i];
     }
-    qk[buffer][vector][d] = x0;
-    qk[buffer][vector][d + 1] = x1;
-    if (tid < kGdpSteps * kGdpValueDim / 2) {
-      const int j = (2 * tid) / kGdpValueDim;
-      const int e = (2 * tid) % kGdpValueDim;
-      v[buffer][j][e] = Bf16Lo(raw_v);
-      v[buffer][j][e + 1] = Bf16Hi(raw_v);
-    }
-    if (tid <= kGdpSteps)
-      coef[buffer][tid] = raw_coef;
   };
 
   const int row = tid / 4;
-  const int col0 = (tid % 4) * kCols;
+  const int group = tid % 4;
+  const int col0 = group * kCols;
   float* state_rows = a.state + static_cast<std::size_t>(h) * kGdpValueDim *
                                     kGdpKeyDim;
   float s[kCols];
@@ -401,47 +560,53 @@ __global__ __launch_bounds__(kThreads) void GdpRecurrenceKernel(GdpArgs a) {
     store(0);
   }
   __syncthreads();
-  for (int t = 0; t < a.tokens; ++t) {
-    const int buffer = t & 1;
-    if (t + 1 < a.tokens)
-      load(t + 1);
-    const float al = coef[buffer][kGdpSteps];
-#pragma unroll
-    for (int c = 0; c < kCols; ++c)
-      s[c] = __fmul_rn(s[c], al);
-#pragma unroll
-    for (int j = 0; j < kGdpSteps; ++j) {
-      const float* k = qk[buffer][1 + j];
-      float u = 0.0F;
+  for (int t0 = 0; t0 < a.tokens; t0 += kGdpChunk) {
+    const int buffer = (t0 / kGdpChunk) & 1;
+    const bool more = t0 + kGdpChunk < a.tokens;
+    if (more)
+      load(t0 + kGdpChunk);
+    const int count = min(kGdpChunk, a.tokens - t0);
+    for (int i = 0; i < count; ++i) {
+      const int t = t0 + i;
+      const float al = coef[buffer][i][kGdpSteps];
 #pragma unroll
       for (int c = 0; c < kCols; ++c)
-        u = fmaf(s[c], k[col0 + c], u);
-      u += __shfl_xor(u, 1, kWave);
-      u += __shfl_xor(u, 2, kWave);
-      const float cf = __fmul_rn(coef[buffer][j], __fsub_rn(v[buffer][j][row], u));
+        s[c] = __fmul_rn(s[c], al);
+#pragma unroll
+      for (int j = 0; j < kGdpSteps; ++j) {
+        const float* k = qk[buffer][i] + (1 + j) * kGdpVectorStride +
+                         group * kGdpGroupStride;
+        float u = 0.0F;
+#pragma unroll
+        for (int c = 0; c < kCols; ++c)
+          u = fmaf(s[c], k[c], u);
+        u = QuadSum(u);
+        const float cf = __fmul_rn(coef[buffer][i][j],
+                                   __fsub_rn(v[buffer][i][j][row], u));
+#pragma unroll
+        for (int c = 0; c < kCols; ++c)
+          s[c] = fmaf(cf, k[c], s[c]);
+      }
+      const float* q = qk[buffer][i] + group * kGdpGroupStride;
+      float out = 0.0F;
 #pragma unroll
       for (int c = 0; c < kCols; ++c)
-        s[c] = fmaf(cf, k[col0 + c], s[c]);
+        out = fmaf(s[c], q[c], out);
+      out = QuadSum(out);
+      if (group == 0)
+        a.out[static_cast<std::size_t>(t) * kGdpOut + h * kGdpValueDim + row] =
+            F32ToBf16(out);
+      if (a.state_snapshots != nullptr && t + 1 < a.tokens) {
+        float* snap = a.state_snapshots +
+                      static_cast<std::size_t>(t) * kGdpStateFloats +
+                      static_cast<std::size_t>(h) * kGdpValueDim * kGdpKeyDim;
+#pragma unroll
+        for (int c = 0; c < kCols; ++c)
+          snap[row * kGdpKeyDim + col0 + c] = s[c];
+      }
     }
-    const float* q = qk[buffer][0];
-    float out = 0.0F;
-#pragma unroll
-    for (int c = 0; c < kCols; ++c)
-      out = fmaf(s[c], q[col0 + c], out);
-    out += __shfl_xor(out, 1, kWave);
-    out += __shfl_xor(out, 2, kWave);
-    if (tid % 4 == 0)
-      a.out[static_cast<std::size_t>(t) * kGdpOut + h * kGdpValueDim + row] =
-          F32ToBf16(out);
-    if (a.state_snapshots != nullptr && t + 1 < a.tokens) {
-      float* snap = a.state_snapshots +
-                    static_cast<std::size_t>(t) * kGdpStateFloats +
-                    static_cast<std::size_t>(h) * kGdpValueDim * kGdpKeyDim;
-#pragma unroll
-      for (int c = 0; c < kCols; ++c)
-        snap[row * kGdpKeyDim + col0 + c] = s[c];
-    }
-    if (t + 1 < a.tokens)
+    // The other buffer's chunk was read before the previous barrier.
+    if (more)
       store(buffer ^ 1);
     __syncthreads();
   }
@@ -549,43 +714,86 @@ __global__ __launch_bounds__(128) void IndexQueryKernel(AttentionArgs a) {
 }
 
 /// scores[t][s] = sum_h w_h relu(q_h . k_s) for every s <= position + t.
+/// A block takes kIndexQueryTile queries (blockIdx.y) and kKeys * kThreads
+/// keys, kKeys per thread: the thread widens its keys once for all queries.
+/// The queries are read with addresses uniform over the block, so they come
+/// through the scalar cache into SGPRs, not LDS. Every dot product is one FMA
+/// chain over the dimensions in order, whatever the tile.
+template <int kIndexQueryTile, int kKeys>
 __global__ __launch_bounds__(kThreads) void IndexScoresKernel(AttentionArgs a) {
-  __shared__ float qs[kIndexQueryFloats];
-  const int t = blockIdx.y;
-  const int length = a.position + t + 1;
-  if (length <= a.top_k)
+  constexpr int kStep = 16;  // dimensions widened at a time
+  const int t0 = static_cast<int>(blockIdx.y) * kIndexQueryTile;
+  const int tile = min(kIndexQueryTile, a.tokens - t0);
+  // Queries whose keys all fit top_k select without scores.
+  const int last_length = a.position + t0 + tile;
+  if (last_length <= a.top_k)
     return;
-  const float* qrow =
-      a.index_query + static_cast<std::size_t>(t) * kIndexQueryFloats;
-  for (int i = threadIdx.x; i < kIndexQueryFloats; i += kThreads)
-    qs[i] = qrow[i];
-  __syncthreads();
-  const int s = blockIdx.x * kThreads + threadIdx.x;
-  if (s >= length)
+  const float* qrows =
+      a.index_query + static_cast<std::size_t>(t0) * kIndexQueryFloats;
+  const int s0 = static_cast<int>(blockIdx.x) * kThreads * kKeys + threadIdx.x;
+  if (s0 >= last_length)
     return;
-  const std::uint8_t* key = a.cache.index + static_cast<std::size_t>(s) *
-                                                kIndexDim;
-  const float sigma = a.cache.index_scales[s];
-  float dots[kIndexHeads] = {0.0F, 0.0F, 0.0F, 0.0F};
-  for (int d = 0; d < kIndexDim; d += 16) {
-    const uint4 c = *reinterpret_cast<const uint4*>(key + d);
-    const std::uint32_t words[4] = {c.x, c.y, c.z, c.w};
+  const std::uint8_t* key[kKeys];
+  float sigma[kKeys];
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
-      const float kv =
-          __fmul_rn(E4m3ToF32((words[i / 4] >> (8 * (i % 4))) & 0xFFU), sigma);
+  for (int k = 0; k < kKeys; ++k) {
+    const int s = min(s0 + k * kThreads, last_length - 1);
+    key[k] = a.cache.index + static_cast<std::size_t>(s) * kIndexDim;
+    sigma[k] = a.cache.index_scales[s];
+  }
+  float dots[kKeys][kIndexQueryTile][kIndexHeads];
+#pragma unroll
+  for (int k = 0; k < kKeys; ++k)
+#pragma unroll
+    for (int q = 0; q < kIndexQueryTile; ++q)
 #pragma unroll
       for (int h = 0; h < kIndexHeads; ++h)
-        dots[h] = fmaf(qs[h * kIndexDim + d + i], kv, dots[h]);
+        dots[k][q][h] = 0.0F;
+  for (int d = 0; d < kIndexDim; d += kStep) {
+    float kv[kKeys][kStep];
+#pragma unroll
+    for (int k = 0; k < kKeys; ++k) {
+      const uint4 c = *reinterpret_cast<const uint4*>(key[k] + d);
+      const std::uint32_t words[4] = {c.x, c.y, c.z, c.w};
+#pragma unroll
+      for (int i = 0; i < kStep; ++i)
+        kv[k][i] = __fmul_rn(
+            E4m3ToF32((words[i / 4] >> (8 * (i % 4))) & 0xFFU), sigma[k]);
+    }
+#pragma unroll
+    for (int q = 0; q < kIndexQueryTile; ++q) {
+      // Rows past the tile repeat its last (their results are dropped).
+      const float* qr = qrows + min(q, tile - 1) * kIndexQueryFloats + d;
+#pragma unroll
+      for (int h = 0; h < kIndexHeads; ++h) {
+#pragma unroll
+        for (int j = 0; j < kStep; ++j) {
+          const float qv = qr[h * kIndexDim + j];
+#pragma unroll
+          for (int k = 0; k < kKeys; ++k)
+            dots[k][q][h] = fmaf(qv, kv[k][j], dots[k][q][h]);
+        }
+      }
     }
   }
-  float score = 0.0F;
 #pragma unroll
-  for (int h = 0; h < kIndexHeads; ++h) {
-    const float r = dots[h] > 0.0F ? dots[h] : 0.0F;
-    score = __fadd_rn(score, __fmul_rn(qs[kIndexHeads * kIndexDim + h], r));
+  for (int k = 0; k < kKeys; ++k) {
+    const int s = s0 + k * kThreads;
+#pragma unroll
+    for (int q = 0; q < kIndexQueryTile; ++q) {
+      const int length = a.position + t0 + q + 1;
+      if (q >= tile || length <= a.top_k || s >= length)
+        continue;
+      const float* w = qrows + q * kIndexQueryFloats + kIndexHeads * kIndexDim;
+      float score = 0.0F;
+#pragma unroll
+      for (int h = 0; h < kIndexHeads; ++h) {
+        const float r = dots[k][q][h] > 0.0F ? dots[k][q][h] : 0.0F;
+        score = __fadd_rn(score, __fmul_rn(w[h], r));
+      }
+      a.scores[static_cast<std::size_t>(t0 + q) * a.score_stride + s] = score;
+    }
   }
-  a.scores[static_cast<std::size_t>(t) * a.score_stride + s] = score;
 }
 
 /// Order-preserving key of a score; both zeros map to the same key.
@@ -695,6 +903,161 @@ __global__ __launch_bounds__(kTopKThreads) void TopKKernel(AttentionArgs a) {
       out[written + keep_incl - 1] = s;
     eq_before += eq_total;
     written += keep_total;
+  }
+}
+
+/// Positions per thread TopKCachedKernel holds in registers.
+constexpr int kTopKCache = 48;
+
+/// TopKKernel's selection for rows of up to kTopKThreads * kTopKCache
+/// positions, read once: thread i keeps positions j * kTopKThreads + i as
+/// keys in registers. The four radix passes count from the registers, wave
+/// 0 finds each digit. Every wave notes, per chunk of kTopKThreads
+/// positions, the masks of its keys above and at the threshold; one block
+/// scan of their counts (chunk-major) places every kept position in order.
+__global__ __launch_bounds__(kTopKThreads) void TopKCachedKernel(
+    AttentionArgs a) {
+  constexpr int kWaves = kTopKThreads / kWave;
+  __shared__ int hist[256];
+  // Per (chunk, wave): the counts above and at the threshold, then their
+  // exclusive prefix sums, packed (each below 2^16).
+  __shared__ int counts[2][kTopKCache * kWaves];
+  __shared__ int scan[kWaves];
+  __shared__ std::uint32_t prefix_s;
+  __shared__ int remaining_s;
+  __shared__ int bucket_s;
+  const int t = blockIdx.x;
+  const int length = a.position + t + 1;
+  if (length <= a.top_k)
+    return;
+  const int tid = threadIdx.x;
+  const int lane = tid % kWave;
+  const int wave = tid / kWave;
+  const int chunks = (length + kTopKThreads - 1) / kTopKThreads;
+  const float* scores = a.scores + static_cast<std::size_t>(t) * a.score_stride;
+  const auto valid = [&](int j) {
+    return j < chunks && j * kTopKThreads + tid < length;
+  };
+  std::uint32_t keys[kTopKCache];
+#pragma unroll
+  for (int j = 0; j < kTopKCache; ++j)
+    keys[j] = valid(j) ? ScoreKey(scores[j * kTopKThreads + tid]) : 0U;
+  std::uint32_t prefix = 0;
+  std::uint32_t mask = 0;
+  int remaining = a.top_k;
+  int equal = 0;
+  for (int shift = 24; shift >= 0; shift -= 8) {
+    if (tid < 256)
+      hist[tid] = 0;
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < kTopKCache; ++j)
+      if (valid(j) && (keys[j] & mask) == prefix)
+        atomicAdd(&hist[(keys[j] >> shift) & 255U], 1);
+    __syncthreads();
+    if (wave == 0) {
+      // Lane l takes bins 255 - 8l down to 248 - 8l.
+      int c[8];
+      int sum = 0;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        c[i] = hist[255 - 8 * lane - i];
+        sum += c[i];
+      }
+      int incl = sum;
+#pragma unroll
+      for (int o = 1; o < kWave; o <<= 1) {
+        const int y = __shfl_up(incl, o, kWave);
+        if (lane >= o)
+          incl += y;
+      }
+      const int above = incl - sum;
+      if (above < remaining && remaining <= incl) {
+        int cum = above;
+        int i = 0;
+        while (cum + c[i] < remaining)
+          cum += c[i++];
+        remaining_s = remaining - cum;
+        bucket_s = c[i];
+        prefix_s = prefix | (static_cast<std::uint32_t>(255 - 8 * lane - i)
+                             << shift);
+      }
+    }
+    __syncthreads();
+    prefix = prefix_s;
+    remaining = remaining_s;
+    equal = bucket_s;
+    mask |= 255U << shift;
+  }
+  std::uint32_t gt_mask[kTopKCache];
+  std::uint32_t eq_mask[kTopKCache];
+#pragma unroll
+  for (int j = 0; j < kTopKCache; ++j) {
+    gt_mask[j] = __builtin_amdgcn_ballot_w32(valid(j) && keys[j] > prefix);
+    eq_mask[j] = __builtin_amdgcn_ballot_w32(valid(j) && keys[j] == prefix);
+    if (lane == 0 && j < chunks)
+      counts[0][j * kWaves + wave] = (__builtin_popcount(gt_mask[j]) << 16) |
+                                     __builtin_popcount(eq_mask[j]);
+  }
+  __syncthreads();
+  // Exclusive scan of the packed counts: thread i takes `per` consecutive
+  // entries.
+  const int n = chunks * kWaves;
+  const int per = (n + kTopKThreads - 1) / kTopKThreads;
+  int local = 0;
+  for (int k = 0; k < per; ++k) {
+    const int i = tid * per + k;
+    if (i < n)
+      local += counts[0][i];
+  }
+  int x = local;
+#pragma unroll
+  for (int o = 1; o < kWave; o <<= 1) {
+    const int y = __shfl_up(x, o, kWave);
+    if (lane >= o)
+      x += y;
+  }
+  if (lane == kWave - 1)
+    scan[wave] = x;
+  __syncthreads();
+  if (wave == 0) {
+    int v = scan[lane];
+    const int own = v;
+#pragma unroll
+    for (int o = 1; o < kWave; o <<= 1) {
+      const int y = __shfl_up(v, o, kWave);
+      if (lane >= o)
+        v += y;
+    }
+    scan[lane] = v - own;
+  }
+  __syncthreads();
+  int run = scan[wave] + x - local;
+  for (int k = 0; k < per; ++k) {
+    const int i = tid * per + k;
+    if (i < n) {
+      counts[1][i] = run;
+      run += counts[0][i];
+    }
+  }
+  __syncthreads();
+  // Keys above the threshold, then the last `remaining` equal ones.
+  const int skip = equal - remaining;
+  const std::uint32_t below = (1U << lane) - 1U;
+  std::int32_t* out = a.selection + static_cast<std::size_t>(t) * a.top_k;
+#pragma unroll
+  for (int j = 0; j < kTopKCache; ++j) {
+    if (j < chunks) {
+      const int base = counts[1][j * kWaves + wave];
+      const int gt_before =
+          (base >> 16) + __builtin_popcount(gt_mask[j] & below);
+      const int eq_before =
+          (base & 0xFFFF) + __builtin_popcount(eq_mask[j] & below);
+      const bool is_gt = ((gt_mask[j] >> lane) & 1U) != 0;
+      const bool is_eq = ((eq_mask[j] >> lane) & 1U) != 0;
+      if (is_gt || (is_eq && eq_before >= skip))
+        out[gt_before + max(0, eq_before - skip)] = j * kTopKThreads + tid;
+    }
   }
 }
 
@@ -1026,7 +1389,7 @@ hipError_t ReplaceStreamRows(const std::uint16_t* rows, std::uint16_t* streams,
 hipError_t ReadNorm(const std::uint16_t* streams, const ConnectionFactors& f,
                     const float* weight, std::uint16_t* out, int rows,
                     int hidden, float eps, hipStream_t stream) {
-  if (hidden > kMaxWidth)
+  if (hidden > kMaxWidth || hidden % 4 != 0)
     return hipErrorInvalidValue;
   ReadNormKernel<<<rows, kThreads, 0, stream>>>(streams, f, weight, out,
                                                 hidden, eps);
@@ -1036,7 +1399,9 @@ hipError_t ReadNorm(const std::uint16_t* streams, const ConnectionFactors& f,
 hipError_t WriteStreams(std::uint16_t* streams, const std::uint16_t* u1,
                         const std::uint16_t* u2, const ConnectionFactors& f,
                         int rows, int hidden, hipStream_t stream) {
-  WriteStreamsKernel<<<dim3(Blocks(hidden, kThreads), rows), kThreads, 0,
+  if (hidden % 4 != 0)
+    return hipErrorInvalidValue;
+  WriteStreamsKernel<<<dim3(Blocks(hidden, 4 * kThreads), rows), kThreads, 0,
                        stream>>>(streams, u1, u2, f, hidden);
   return hipGetLastError();
 }
@@ -1097,6 +1462,16 @@ hipError_t LayerNorm(const std::uint16_t* x, const float* weight,
 }
 
 hipError_t GdpConv(const GdpArgs& args, hipStream_t stream) {
+  if (args.tokens >= kGdpConvGroup && args.conv_snapshots == nullptr) {
+    GdpConvTokensKernel<<<dim3(Blocks(kGdpChannels, kThreads),
+                               Blocks(args.tokens, kGdpConvGroup)),
+                          kThreads, 0, stream>>>(
+        args.proj, args.conv_weight, args.conv_state, args.conv_out,
+        args.tokens);
+    GdpConvWindowKernel<<<Blocks(kGdpChannels, kThreads), kThreads, 0,
+                          stream>>>(args.proj, args.conv_state, args.tokens);
+    return hipGetLastError();
+  }
   GdpConvKernel<<<Blocks(kGdpChannels, kThreads), kThreads, 0, stream>>>(
       args.proj, args.conv_weight, args.conv_state, args.conv_out,
       args.conv_snapshots, args.tokens);
@@ -1106,7 +1481,12 @@ hipError_t GdpConv(const GdpArgs& args, hipStream_t stream) {
 hipError_t GdpRecurrence(const GdpArgs& args, hipStream_t stream) {
   if (args.prep == nullptr && args.tokens > 0)
     return hipErrorInvalidValue;
-  GdpRecurrenceKernel<<<kGdpHeads, kThreads, 0, stream>>>(args);
+  if (args.tokens >= kGdpPrepParallel) {
+    GdpPrepKernel<<<args.tokens, kThreads, 0, stream>>>(args);
+    GdpRecurrenceKernel<true><<<kGdpHeads, kThreads, 0, stream>>>(args);
+  } else {
+    GdpRecurrenceKernel<false><<<kGdpHeads, kThreads, 0, stream>>>(args);
+  }
   return hipGetLastError();
 }
 
@@ -1122,9 +1502,27 @@ hipError_t AttentionSelect(const AttentionArgs& args, hipStream_t stream) {
   if (args.score_stride < longest)
     return hipErrorInvalidValue;
   IndexQueryKernel<<<args.tokens, 128, 0, stream>>>(args);
-  IndexScoresKernel<<<dim3(Blocks(longest, kThreads), args.tokens), kThreads,
-                      0, stream>>>(args);
-  TopKKernel<<<args.tokens, kTopKThreads, 0, stream>>>(args);
+  // Decode and verify passes score few queries: a larger tile would compute
+  // the others' products for nothing.
+  const auto scores = [&]<int kTile, int kKeys>() {
+    IndexScoresKernel<kTile, kKeys>
+        <<<dim3(Blocks(longest, kThreads * kKeys), Blocks(args.tokens, kTile)),
+           kThreads, 0, stream>>>(args);
+  };
+  if (args.tokens == 1)
+    scores.template operator()<1, 1>();
+  else if (args.tokens <= 4)
+    scores.template operator()<4, 1>();
+  else if (args.tokens <= 8)
+    scores.template operator()<8, 1>();
+  else
+    scores.template operator()<8, 2>();
+  // Measured at 33K positions: 1 row 0.08 -> 0.03 ms, 128 rows 0.44 ->
+  // 0.19 ms, 2048 rows 6.6 -> 3.8 ms.
+  if (longest <= kTopKThreads * kTopKCache)
+    TopKCachedKernel<<<args.tokens, kTopKThreads, 0, stream>>>(args);
+  else
+    TopKKernel<<<args.tokens, kTopKThreads, 0, stream>>>(args);
   return hipGetLastError();
 }
 

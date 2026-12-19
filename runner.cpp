@@ -185,7 +185,9 @@ public:
       identity =
           "schema=gufo-text-continuation-v2\nmodel_kind=mistral5\n"
           "artifact_id=" +
-          artifact_fingerprint + "\nstate_abi=" + state_abi_ +
+          artifact_fingerprint +
+          "\nweights=" + (model_->Bf16Weights() ? "bf16" : "mxint8") +
+          "\nstate_abi=" + state_abi_ +
           "\ntokenizer=tekken-v15\nchat_template=mistral-v15\n"
           "context_tokens=" +
           std::to_string(context_) + '\n';
@@ -864,6 +866,9 @@ std::shared_ptr<ext::TextModelRunner> CreateMistral5TextRunner(
   model_options.vision =
       config->vision.has_value() && !(no_vision != nullptr && *no_vision);
   model_options.mtp_drafts = drafts;
+  const bool* bf16_weights =
+      ext::FindOption<bool>(options.provider_options, "--bf16-weights");
+  model_options.bf16_weights = bf16_weights != nullptr && *bf16_weights;
   auto model = Model::Load(options.model_path, model_options, error);
   if (!model)
     return nullptr;

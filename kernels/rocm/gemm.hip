@@ -24,6 +24,8 @@ constexpr int kTileK = 64;
 /// chain: 9.4e-9); chains of 8 cost the prefill products about 3 %, chains
 /// of 16 about 1 %.
 constexpr int kSegmentSteps = 4;
+/// Row blocks of a dense product's block group (GemmKernel).
+constexpr int kDenseGroupBlocks = 4;
 /// Row stride of the activation tile in LDS: 144 bytes keeps the 16-byte
 /// reads of eight consecutive rows on distinct banks.
 constexpr int kLdsStride = kTileK + 8;
@@ -135,10 +137,32 @@ __device__ __forceinline__ void WidenE2m1(uint4 codes, std::uint32_t e,
   }
 }
 
+/// Sixteen MXINT8 codes (biased by 128; byte j = column j) times
+/// 2^(e - 127) as eight BF16 pairs, for 1 <= e <= 247 (QuantizeMxint8Rows):
+/// u * 2^(e - 127) and -128 * 2^(e - 127) are exact, so the FMA's sum
+/// (u - 128) * 2^(e - 127) is too, a normal number with at most 7
+/// significant bits.
+__device__ __forceinline__ void WidenI8(uint4 codes, std::uint32_t e,
+                                        std::uint32_t* w) {
+  const float scale = __uint_as_float(e << 23);
+  const float bias = -128.0F * scale;
+  const std::uint32_t words[4] = {codes.x, codes.y, codes.z, codes.w};
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const std::uint32_t x = words[i];
+    const float v0 = fmaf(static_cast<float>(x & 0xFFU), scale, bias);
+    const float v1 = fmaf(static_cast<float>((x >> 8) & 0xFFU), scale, bias);
+    const float v2 = fmaf(static_cast<float>((x >> 16) & 0xFFU), scale, bias);
+    const float v3 = fmaf(static_cast<float>(x >> 24), scale, bias);
+    w[2 * i] = Pack(v0, v1);
+    w[2 * i + 1] = Pack(v2, v3);
+  }
+}
+
 // The weights of one step (kTileK columns) of the lane's row as loaded,
 // widened when used: loads in flight do not wait for the widening. BF16: all
-// 64 columns. MXFP8 and MXFP4: half-wave h loads columns 32h .. 32h + 31
-// (one scale) and widens them; the halves exchange the results.
+// 64 columns. MXFP8, MXINT8 and MXFP4: half-wave h loads columns 32h .. 32h
+// + 31 (one scale) and widens them; the halves exchange the results.
 template <Format kFormat>
 struct RawStep;
 
@@ -153,6 +177,9 @@ struct RawStep<Format::kMxfp8> {
   std::uint32_t e;      ///< the word holding the scale
   std::uint32_t shift;  ///< of the scale byte in it
 };
+
+template <>
+struct RawStep<Format::kMxint8> : RawStep<Format::kMxfp8> {};
 
 template <>
 struct RawStep<Format::kMxfp4> {
@@ -178,7 +205,7 @@ __device__ __forceinline__ void LoadRaw(const Weights& w, std::size_t row,
     const std::size_t at = row * (w.cols / 32) + k0 / 32 + half;
     const std::uint32_t word =
         *reinterpret_cast<const std::uint32_t*>(w.scales + (at & ~std::size_t{3}));
-    if constexpr (kFormat == Format::kMxfp8) {
+    if constexpr (kFormat == Format::kMxfp8 || kFormat == Format::kMxint8) {
       const auto* p = reinterpret_cast<const uint4*>(data + k0 + 32 * half);
       r.v[0] = p[0];
       r.v[1] = p[1];
@@ -211,6 +238,9 @@ __device__ __forceinline__ void Widen(const RawStep<kFormat>& r, int half,
     if constexpr (kFormat == Format::kMxfp8) {
       WidenE4m3(r.v[0], e, mine[0].w);
       WidenE4m3(r.v[1], e, mine[1].w);
+    } else if constexpr (kFormat == Format::kMxint8) {
+      WidenI8(r.v[0], e, mine[0].w);
+      WidenI8(r.v[1], e, mine[1].w);
     } else {
       std::uint32_t words[16];
       WidenE2m1(r.v, e, words);
@@ -275,18 +305,39 @@ __device__ __forceinline__ void Store(const Rows& r, int out_row, int n,
 template <Format kFormat, Epilogue kEpilogue, bool kGrouped, int kMTiles>
 __global__ __launch_bounds__(kThreads) void GemmKernel(Weights w, Rows r) {
   constexpr int kRows = 16 * kMTiles;
-  __shared__ __attribute__((aligned(16))) std::uint16_t tile[kRows * kLdsStride];
+  constexpr int kBuffers = kGrouped ? 2 : 1;
+  __shared__ __attribute__((aligned(16)))
+  std::uint16_t tiles[kBuffers][kRows * kLdsStride];
   const int lane = threadIdx.x % kWave;
   const int wave = threadIdx.x / kWave;
   int first = 0;
   int count = 0;
   std::size_t base = 0;
-  // Dense: row blocks first, so that a tile of weight rows is read once while
-  // the activations come from the cache. Grouped: a chunk's weight tiles
-  // first, so that its activation rows stay in the cache while every weight
-  // row of its expert is read once.
-  const int row_block = static_cast<int>(kGrouped ? blockIdx.y : blockIdx.x);
-  const int n_tile = static_cast<int>(kGrouped ? blockIdx.x : blockIdx.y);
+  // Grouped: a chunk's weight tiles first, so that its activation rows stay
+  // in the cache while every weight row of its expert is read once. Dense
+  // (one-dimensional grid): groups of kDenseGroupBlocks row blocks, each
+  // group over all weight tiles, its row blocks first: the blocks in flight
+  // share a few row blocks of activations, which then stay in L2, and each
+  // tile of weight rows is read once per group. With all row blocks first,
+  // the GDP input product of 2035 rows missed L2 for 2.8e7 lines per call
+  // (the whole activation matrix for every few weight tiles); in groups of
+  // four, 6.9e6, and the products of 2035 rows run 4 to 10 % faster.
+  int row_block = 0;
+  int n_tile = 0;
+  if constexpr (kGrouped) {
+    row_block = static_cast<int>(blockIdx.y);
+    n_tile = static_cast<int>(blockIdx.x);
+  } else {
+    const int row_blocks = (r.rows + kRows - 1) / kRows;
+    const int n_tiles = static_cast<int>(gridDim.x) / row_blocks;
+    const int pid = static_cast<int>(blockIdx.x);
+    const int per_group = kDenseGroupBlocks * n_tiles;
+    const int group_first = pid / per_group * kDenseGroupBlocks;
+    const int group = min(row_blocks - group_first, kDenseGroupBlocks);
+    const int local = pid % per_group;
+    row_block = group_first + local % group;
+    n_tile = local / group;
+  }
   if constexpr (kGrouped) {
     const int c = row_block;
     if (c >= *r.chunk_count)
@@ -330,7 +381,102 @@ __global__ __launch_bounds__(kThreads) void GemmKernel(Weights w, Rows r) {
   // The step loop for kActive tiles of 16 activation rows: a condition per
   // tile inside it would make every product a branch of its own that waits
   // for its own LDS reads.
-  const auto run = [&]<int kActive>() {
+  // Grouped: two activation tiles, the step's, read by the products, and the
+  // next step's, written meanwhile, while the next but one loads from
+  // memory: one barrier per step. The raw weights of kAhead steps are in use
+  // while the next kAhead load (the experts' products wait for memory: one
+  // step ahead leaves them at 17.2 ms per layer of 2048 tokens, two at 15.6).
+  // Dense: one tile (two would halve the occupancy of its 128-row blocks),
+  // two barriers per step.
+  constexpr int kAhead = kFormat == Format::kBf16 ? 1 : 2;
+  const auto load_pieces = [&](int step, uint4* pieces) {
+    const int k0 = step * kTileK;
+#pragma unroll
+    for (int i = 0; i < kMTiles; ++i)
+      pieces[i] = source[i] != nullptr
+                      ? *reinterpret_cast<const uint4*>(source[i] + k0)
+                      : uint4{0U, 0U, 0U, 0U};
+  };
+  const auto store_pieces = [&](std::uint16_t* tile, const uint4* pieces) {
+#pragma unroll
+    for (int i = 0; i < kMTiles; ++i) {
+      const int q = threadIdx.x + i * kThreads;
+      *reinterpret_cast<uint4*>(tile + (q / 8) * kLdsStride + (q % 8) * 8) =
+          pieces[i];
+    }
+  };
+  const auto run_grouped = [&]<int kActive>() {
+    // Raw weights of kAhead steps in use and of the next kAhead in flight.
+    RawStep<kFormat> raw[kAhead];
+#pragma unroll
+    for (int u = 0; u < kAhead; ++u)
+      LoadRaw<kFormat>(w, row, min(u, steps - 1) * kTileK, half, raw[u]);
+    uint4 pieces[kMTiles];
+    load_pieces(0, pieces);
+    store_pieces(tiles[0], pieces);
+    if (steps > 1)
+      load_pieces(1, pieces);
+    __syncthreads();
+    for (int step0 = 0; step0 < steps; step0 += kAhead) {
+      RawStep<kFormat> next[kAhead];
+      if constexpr (kFormat != Format::kBf16) {
+#pragma unroll
+        for (int u = 0; u < kAhead; ++u)
+          LoadRaw<kFormat>(w, row, min(step0 + kAhead + u, steps - 1) * kTileK,
+                           half, next[u]);
+      }
+#pragma unroll
+      for (int u = 0; u < kAhead; ++u) {
+        const int step = step0 + u;
+        if (step >= steps)
+          break;
+        const int k0 = step * kTileK;
+        const std::uint16_t* tile = tiles[step & 1];
+        if (step % w.segment_steps == 0) {
+#pragma unroll
+          for (int t = 0; t < kMTiles; ++t)
+            acc[t] = Accumulator{};
+        }
+        Fragment b[4];
+        if constexpr (kFormat == Format::kBf16) {
+          LoadRaw<kFormat>(w, row, k0, half, raw[0]);
+          Widen<kFormat>(raw[0], half, b);
+        } else {
+          Widen<kFormat>(raw[u], half, b);
+        }
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+#pragma unroll
+          for (int t = 0; t < kMTiles; ++t) {
+            if (t < kActive) {
+              const Fragment a =
+                  Load16(tile + (t * 16 + column) * kLdsStride + s * 16);
+              acc[t] =
+                  __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b[s], acc[t]);
+            }
+          }
+        }
+        if ((step + 1) % w.segment_steps == 0 || step + 1 == steps) {
+          const bool first_segment = step < w.segment_steps;
+#pragma unroll
+          for (int t = 0; t < kMTiles; ++t)
+            total[t] = first_segment ? acc[t] : total[t] + acc[t];
+        }
+        if (step + 1 < steps) {
+          store_pieces(tiles[(step + 1) & 1], pieces);
+          if (step + 2 < steps)
+            load_pieces(step + 2, pieces);
+        }
+        __syncthreads();
+      }
+      if constexpr (kFormat != Format::kBf16) {
+#pragma unroll
+        for (int u = 0; u < kAhead; ++u)
+          raw[u] = next[u];
+      }
+    }
+  };
+  const auto run_dense = [&]<int kActive>() {
     RawStep<kFormat> raw;
     LoadRaw<kFormat>(w, row, 0, half, raw);
     for (int step = 0; step < steps; ++step) {
@@ -361,8 +507,8 @@ __global__ __launch_bounds__(kThreads) void GemmKernel(Weights w, Rows r) {
 #pragma unroll
       for (int i = 0; i < kMTiles; ++i) {
         const int q = threadIdx.x + i * kThreads;
-        *reinterpret_cast<uint4*>(tile + (q / 8) * kLdsStride + (q % 8) * 8) =
-            pieces[i];
+        *reinterpret_cast<uint4*>(tiles[0] + (q / 8) * kLdsStride +
+                                  (q % 8) * 8) = pieces[i];
       }
       __syncthreads();
 #pragma unroll
@@ -371,7 +517,7 @@ __global__ __launch_bounds__(kThreads) void GemmKernel(Weights w, Rows r) {
         for (int t = 0; t < kMTiles; ++t) {
           if (t < kActive) {
             const Fragment a =
-                Load16(tile + (t * 16 + column) * kLdsStride + s * 16);
+                Load16(tiles[0] + (t * 16 + column) * kLdsStride + s * 16);
             acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b[s], acc[t]);
           }
         }
@@ -384,6 +530,12 @@ __global__ __launch_bounds__(kThreads) void GemmKernel(Weights w, Rows r) {
           total[t] = first_segment ? acc[t] : total[t] + acc[t];
       }
     }
+  };
+  const auto run = [&]<int kActive>() {
+    if constexpr (kGrouped)
+      run_grouped.template operator()<kActive>();
+    else
+      run_dense.template operator()<kActive>();
   };
   if constexpr (kGrouped) {
     switch (m_tiles) {
@@ -669,8 +821,8 @@ hipError_t LaunchDense(const Weights& w, const Rows& r,
             w, r, nullptr, scratch.partials, scratch.counters, stage_cols);
     return hipGetLastError();
   }
-  const dim3 grid((r.rows + kGemmBlockRows - 1) / kGemmBlockRows,
-                  (w.rows + kTileN - 1) / kTileN);
+  const dim3 grid((r.rows + kGemmBlockRows - 1) / kGemmBlockRows *
+                  ((w.rows + kTileN - 1) / kTileN));
   GemmKernel<kFormat, kEpilogue, false, kDenseMTiles>
       <<<grid, kThreads, 0, stream>>>(w, r);
   return hipGetLastError();
@@ -795,6 +947,30 @@ hipError_t ProductBf16(const Bf16Matrix& w, const ProductArgs& args,
        .cols = w.cols,
        .pitch = static_cast<std::size_t>(w.pitch != 0 ? w.pitch : w.cols) * 2},
       args, scratch, stream);
+}
+
+hipError_t ProductDense(const DenseMatrix& w, const ProductArgs& args,
+                        const ProductScratch& scratch, hipStream_t stream) {
+  if (w.data == nullptr)
+    return hipErrorInvalidValue;
+  const auto element_bytes = w.format == Format::kBf16 ? 2 : 1;
+  const Weights weights{
+      .data = w.data,
+      .scales = w.exponents,
+      .rows = w.rows,
+      .cols = w.cols,
+      .pitch = static_cast<std::size_t>(w.pitch != 0 ? w.pitch
+                                                     : w.cols * element_bytes)};
+  switch (w.format) {
+    case Format::kBf16:
+      return Dense<Format::kBf16>(weights, args, scratch, stream);
+    case Format::kMxint8:
+      if (w.exponents == nullptr)
+        return hipErrorInvalidValue;
+      return Dense<Format::kMxint8>(weights, args, scratch, stream);
+    default:
+      return hipErrorInvalidValue;
+  }
 }
 
 hipError_t ProductMxfp8(const Mxfp8Matrix& w, const ProductArgs& args,

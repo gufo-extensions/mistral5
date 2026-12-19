@@ -24,6 +24,28 @@ struct Bf16Matrix {
   int pitch{0};
 };
 
+/// How a product matrix holds its weights.
+enum class WeightFormat {
+  kBf16,    ///< BF16
+  kMxfp8,   ///< e4m3 codes, an E8M0 scale per 32 columns
+  kMxint8,  ///< int8 codes, an E8M0 scale per 32 columns
+  kMxfp4,   ///< e2m1 codes, an E8M0 scale per 32 columns (routed experts)
+};
+
+/// A matrix the checkpoint stores in BF16, on the device as stored (kBf16:
+/// `data` BF16 `[rows][cols]`) or as its MXINT8 copy (kMxint8: `data` int8
+/// codes biased by 128 `[rows][cols]`, `exponents` E8M0 `[rows][cols / 32]`;
+/// element (r, c) is (code - 128) * 2^(exponent - 127), a BF16 value; see
+/// QuantizeMxint8Rows). Rows `pitch` bytes apart.
+struct DenseMatrix {
+  WeightFormat format{WeightFormat::kBf16};
+  const void* data{nullptr};
+  const std::uint8_t* exponents{nullptr};
+  int rows{0};
+  int cols{0};
+  int pitch{0};
+};
+
 /// MXFP8 matrix: e4m3 codes `[rows][cols]`, rows `pitch` bytes apart (0:
 /// cols), and E8M0 exponents `[rows][cols / 32]`; element (r, c) is
 /// code * 2^(exponent - 127).
@@ -60,19 +82,19 @@ struct ConnectionFactors {
 /// q (3072) | k (9216) | v (4608) | z = wo_gate (1536) | decay (24) |
 /// beta (72), so one product computes them all.
 struct DeviceGdp {
-  Bf16Matrix in;
+  DenseMatrix in;
   const float* conv{nullptr};     ///< [q|k|v channels][4], FP32
   const float* a_log{nullptr};    ///< [heads]
   const float* dt_bias{nullptr};  ///< [heads]
   const float* o_norm{nullptr};   ///< [heads * v_dim]
-  Bf16Matrix out;                 ///< wo
+  DenseMatrix out;                ///< wo
 };
 
 struct DeviceAttention {
-  Mxfp8Matrix qkv;      ///< wq | wk | wv, [4096 + 256 + 256][hidden]
-  Mxfp8Matrix wo;       ///< [hidden][4096]
-  Mxfp8Matrix index_q;  ///< indexer wq_b [heads * dim][hidden]
-  Bf16Matrix index_kw;  ///< indexer wk | weights_proj [dim + heads][hidden]
+  Mxfp8Matrix qkv;       ///< wq | wk | wv, [4096 + 256 + 256][hidden]
+  Mxfp8Matrix wo;        ///< [hidden][4096]
+  Mxfp8Matrix index_q;   ///< indexer wq_b [heads * dim][hidden]
+  DenseMatrix index_kw;  ///< indexer wk | weights_proj [dim + heads][hidden]
   const float* q_norm_w{nullptr};  ///< indexer q_input_norm [hidden]
   const float* q_norm_b{nullptr};
   const float* k_norm_w{nullptr};  ///< indexer k_norm [dim]
@@ -80,11 +102,11 @@ struct DeviceAttention {
 };
 
 struct DeviceMoe {
-  Bf16Matrix gate;             ///< [experts][hidden]
+  Bf16Matrix gate;             ///< [experts][hidden], always BF16
   const float* bias{nullptr};  ///< router_biases [experts]
-  Bf16Matrix down;             ///< routed_expert_down_proj [latent][hidden]
+  DenseMatrix down;            ///< routed_expert_down_proj [latent][hidden]
   const float* latent_norm{nullptr};  ///< [latent]
-  Bf16Matrix up;          ///< routed_expert_up_proj [hidden][latent]
+  DenseMatrix up;         ///< routed_expert_up_proj [hidden][latent]
   Mxfp8Matrix shared_w1;  ///< [expert_hidden][hidden]
   Mxfp8Matrix shared_w2;  ///< [hidden][expert_hidden]
   Mxfp4Experts w1;        ///< [experts][expert_hidden][latent]
@@ -119,14 +141,15 @@ struct DeviceMtp {
   const float* ffn_norm{nullptr};
   const float* shortcut_norm{nullptr};
   DeviceMoe moe;
-  /// The shared output head as MXFP8 with block scales of its own, for the
-  /// drafts only: half the BF16 head's bytes per draft step. The verify
-  /// pass judges every draft with the BF16 head.
-  Mxfp8Matrix draft_head;
+  /// The shared output head as MXINT8, for the drafts: the trunk's head when
+  /// that is MXINT8, otherwise a copy with half the BF16 head's bytes per
+  /// draft step (the verify pass judges every draft with the BF16 head).
+  DenseMatrix draft_head;
 };
 
 /// Every trunk tensor on the device, in the formats the kernels read: BF16
-/// matrices as stored, MXFP8 linears rounded at load as vLLM does (e4m3 +
+/// matrices as MXINT8 copies (or as stored with `bf16_weights`; the router
+/// always as stored), MXFP8 linears rounded at load as vLLM does (e4m3 +
 /// E8M0), MXFP4 experts as stored, vectors widened to FP32 and the
 /// connection logits turned into their factors.
 class DeviceModel {
@@ -138,12 +161,13 @@ public:
   /// With `mtp`, the MTP module too (the checkpoint must have it).
   [[nodiscard]] static std::unique_ptr<DeviceModel> Upload(
       const CheckpointWeights& weights, const WeightSource& source,
-      const Config& config, bool mtp, std::string* error = nullptr);
+      const Config& config, bool mtp, bool bf16_weights,
+      std::string* error = nullptr);
 
   [[nodiscard]] const Bf16Matrix& embeddings() const noexcept {
     return embeddings_;
   }
-  [[nodiscard]] const Bf16Matrix& output() const noexcept { return output_; }
+  [[nodiscard]] const DenseMatrix& output() const noexcept { return output_; }
   [[nodiscard]] const float* final_norm() const noexcept { return final_norm_; }
   [[nodiscard]] const ConnectionFactors& readout() const noexcept {
     return readout_;
@@ -162,7 +186,7 @@ private:
   friend struct Uploader;
 
   Bf16Matrix embeddings_;
-  Bf16Matrix output_;
+  DenseMatrix output_;
   const float* final_norm_{nullptr};
   ConnectionFactors readout_;
   std::vector<DeviceBlock> blocks_;

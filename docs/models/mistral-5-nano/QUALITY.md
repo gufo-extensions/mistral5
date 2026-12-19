@@ -4,10 +4,11 @@ There is no capability score yet. This page records numerical checks of the
 HIP runtime against the extension's CPU reference, the extension's tests and
 Gufo's functional API suites, measured December 18, 2026, with Mistral's
 checkpoint at revision `9cd610c3`: with the code of release 0.1.0 the
-numerical checks on Gufo 0.41.0 (`06aea4c2`), the tests on 0.41.0 and
-0.43.0, the text suites on 0.43.0 (`b4ffa663`); with the code of release
-0.2.0 the image and multi-token prediction checks and suites
-on 0.43.0 and the tests on both.
+numerical checks with BF16 weights on Gufo 0.41.0 (`06aea4c2`); with the
+code of release 0.2.0 the image checks and suites on 0.43.0 (`b4ffa663`);
+with the code of release 0.3.0, which loads the BF16 matrices as MXINT8 by
+default, the [MXINT8 checks](#mxint8-weights), the multi-token prediction
+checks, the tests and the text suites on 0.43.0.
 
 ## The reference
 
@@ -36,6 +37,10 @@ included. On the 2,605-token needle prompt below, where the indexer selects
 
 ## HIP runtime versus the reference
 
+The checks in this section ran with the checkpoint's BF16 matrices
+(`--bf16-weights`), the reference's arithmetic.
+[MXINT8 weights](#mxint8-weights) repeats them with the default weights.
+
 ### Per block
 
 `mistral5_forward_probe --dump` writes the three residual streams after every
@@ -53,7 +58,8 @@ more than one BF16 ulp.
 | GDP + MoE | 20 | 7.9e-4 (3.9e-4 to 1.5e-3) | 1.9 % (1.0 to 4.1 %) |
 | GDP + dense FFN | 4 | 7.7e-4 (7.0e-4 to 2.3e-3) | 2.2 % (0.6 to 7.0 %) |
 
-These errors are of the size of BF16 rounding: both sides round the same
+With the code of 0.3.0 and `--bf16-weights`, the check gives the same
+figures. These errors are of the size of BF16 rounding: both sides round the same
 intermediate values to BF16, but they accumulate in different orders, so a
 value near a rounding boundary can end one ulp apart and move later
 roundings with it. The largest differences in ulps belong to values near
@@ -80,7 +86,8 @@ MoE), 1.6e-3 (GDP + MoE) and 1.7e-3 (GDP + dense FFN).
 ### Along reference continuations
 
 The ctest `mistral5.forward` replays the two cases of
-`tests/fixtures/forward_golden.json`:
+`tests/fixtures/forward_golden.json` (`mistral5.forward_mxint8` does the
+same with the default weights):
 
 - `chat_high`: a 25-token chat prompt at reasoning effort `high` and the
   reference's 24 greedy tokens;
@@ -122,26 +129,86 @@ probe's run picked the reference's token in 23; the other is a near tie
 (within the test's margin of 1.0), which splits differently with each change
 of rounding points.
 
+## MXINT8 weights
+
+By default the runtime loads the checkpoint's BF16 matrices of the products
+(the GDP projections, the routed experts' latent projections, the indexer's
+key projection and the output head; 5.4 GiB) as MXINT8 copies (2.8 GiB). For
+each block of 32 weights of a row it takes the smallest power of two 2^k
+with max |w| ≤ 127 · 2^k and stores q = w / 2^k rounded to the nearest
+integer (ties to even). Every q · 2^k is a BF16 value with at most 7
+significant bits, so the kernels widen it exactly and run the same products
+as for BF16 weights. The largest weight of a block keeps 7 of its 8 bits;
+smaller ones keep fewer. Decoding reads all of these matrices for every
+token, which is why the copies make it 35 % faster
+([BENCHMARKS.md](BENCHMARKS.md)). The routers, the embedding, the MXFP8
+projections and the MXFP4 experts are unchanged.
+
+### Against the BF16 weights
+
+`mistral5_weights_probe` runs texts teacher-forced in passes of 8 tokens,
+once with each kind of weights, and compares the next-token distributions at
+every position: the 32 most likely tokens of the BF16 run, plus the rest as
+one outcome, so the KL divergence is a lower bound. The texts are the first
+2,048 tokens each of Gufo's Markdown documentation, of Gufo 0.43.0's
+`src/cli/main.cpp` and `tests/functional/test_runner.py`, and of the GNU GPL
+version 3, which the model predicts almost perfectly:
+
+| Text | Same most likely token | KL mean | KL p99 | KL max | Perplexity, BF16 | Perplexity, MXINT8 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Documentation (Markdown) | 97.80 % | 0.00161 | 0.0139 | 0.190 | 3.134 | 3.142 |
+| `main.cpp` | 99.02 % | 0.00118 | 0.0151 | 0.090 | 2.470 | 2.476 |
+| `test_runner.py` | 98.68 % | 0.00145 | 0.0154 | 0.112 | 3.338 | 3.336 |
+| GPL 3 | 100.00 % | 0.00005 | 0.0003 | 0.049 | 1.023 | 1.023 |
+| All 8,192 positions | 98.88 % | 0.00107 | 0.0131 | 0.190 | 2.267 | 2.270 |
+
+### Against the reference
+
+`forward.py --check-blocks` on a trace of the default weights (the same
+`chat_high` prompt; the reference keeps its BF16 weights):
+
+| Block | Blocks | Relative error, median (range) | > 1 ulp, median (range) |
+| --- | ---: | --- | --- |
+| GDP | 8 | 2.6e-3 (4.0e-4 to 5.4e-3) | 25 % (18 to 28 %) |
+| Attention + MoE | 8 | 2.5e-3 (3.6e-4 to 4.6e-3) | 22 % (12 to 29 %) |
+| GDP + MoE | 20 | 4.7e-3 (2.7e-3 to 7.6e-3) | 33 % (23 to 48 %) |
+| GDP + dense FFN | 4 | 4.5e-3 (2.5e-3 to 5.8e-3) | 31 % (26 to 37 %) |
+
+This is the rounding of the weights, 5 to 30 times the runtime's own error
+with BF16 weights ([per block](#per-block)): a quarter to a third of a
+block's outputs end more than one BF16 ulp from the reference's. Over whole
+texts it changes little, as the table before shows.
+
+`mistral5.forward_mxint8` replays the forward fixture with the default
+weights under the same rules as `mistral5.forward`. The largest logit
+difference to the reference is 0.68 for `chat_high` and 1.19 for
+`harbor_topk32` (1.19 and 1.19 with BF16 weights): as above, this figure
+follows near ties more than precision. Prefill, one-token and 8-token
+passes, and the prompt in four groups of blocks beside a decoding session,
+again agree bit for bit.
+
 ## Extension tests
 
-The 14 `mistral5.*` ctests pass:
+The 15 `mistral5.*` ctests pass:
 
 - `mistral5.config`, `mistral5.probe`: the checkpoint's `params.json` and
   the directory probe.
 - `mistral5.pretokenizer`, `mistral5.tokenizer`, `mistral5.python_json`,
   `mistral5.chat_template`: Tekken and the v15 chat encoding against
   mistral-common 2.0.0rc1, on the fixtures of `tools/reference/*_golden.py`.
-- `mistral5.quant`, `mistral5.checkpoint`: the E4M3, E2M1 and E8M0 codes and
+- `mistral5.quant`, `mistral5.checkpoint`: the E4M3, E2M1 and E8M0 codes,
   the load-time MXFP8 rounding (against digests of vLLM's rounding from
-  `tools/reference/mxfp8_golden.py`), and the binding of every trunk and MTP
-  tensor of the checkpoint.
+  `tools/reference/mxfp8_golden.py`), the MXINT8 rounding (scales, codes,
+  edge cases), and the binding of every trunk and MTP tensor of the
+  checkpoint.
 - `mistral5.tool_calls`: the `mistral-v15` tool dialect.
-- `mistral5.forward`: above.
+- `mistral5.forward`, `mistral5.forward_mxint8`: above, with BF16 and with
+  MXINT8 weights.
 - `mistral5.products`: every product kernel against an FP64 evaluation of
   the same operands. Its outputs must be identical for every row count. The
-  largest relative errors are 2.7e-8 to 2.4e-7 for BF16 weights and 4.1e-7
-  to 7.2e-7 for MXFP8; the routed experts' BF16 outputs are within
-  2.8e-3.
+  largest relative errors are 2.7e-8 to 2.4e-7 for BF16 weights, 4.1e-7 to
+  7.2e-7 for MXFP8 and 2.4e-7 to 8.4e-7 for MXINT8; the routed experts'
+  BF16 outputs are within 2.3e-3.
 - `mistral5.vision_preprocess`, `mistral5.vision`, `mistral5.vision_prompt`:
   image preprocessing (bit-identical to mistral-common), the GPU vision
   encoder against the CPU reference, and the images of a chat prompt
@@ -150,8 +217,10 @@ The 14 `mistral5.*` ctests pass:
 ## Functional API suites
 
 Gufo's HTTP suites (`tests/functional/run.py` of Gufo 0.43.0) ran against
-`gufo serve llm --model "$M" --context 32768 --sessions 4` with
-`--sampling-preset provider --thinking-off-reasons`. `cache-stalls` needs
+`gufo serve llm --model "$M" --context 32768 --sessions 4 --no-vision` with
+`--sampling-preset provider --thinking-off-reasons`, with the code of 0.3.0
+and its default MXINT8 weights. Every result and every failure message was
+the same as with 0.2.0 and its BF16 weights. `cache-stalls` needs
 `--context 65536`. `cache-bridge` and `cache-pressure` each ran on their own
 with a small RAM budget, as they require: `--cache-ram-bytes 805306368`
 (at most 16 of the bridge's 55 MB checkpoints) and `1073741824`.
@@ -203,26 +272,28 @@ trunk pass verifies them ([spec/model.md](spec/model.md), section 9.1).
 `forward.py --mtp 3` runs the module after every greedy token of a case and
 stores its three drafts and the 16 best logits of each; `mistral5.forward`
 drafts after the same tokens and compares the rows for as long as the
-drafts agree, with the trunk's tolerances. The runtime drafts with an MXFP8
-copy of the head, the reference with the BF16 head:
+drafts agree, with the trunk's tolerances. The runtime drafts with the MXINT8
+head (with BF16 weights, an MXINT8 copy of the BF16 head), the reference
+with the BF16 head:
 
-| Case | Rows compared | Drafts equal to the reference's | Largest logit difference |
-| --- | ---: | ---: | ---: |
-| `chat_high` (24 steps) | 70 | 69 | 0.97 |
-| `harbor_topk32` (8 steps, top-k 32) | 22 | 20 | 1.60 |
+| Case | Weights | Rows compared | Drafts equal to the reference's | Largest logit difference |
+| --- | --- | ---: | ---: | ---: |
+| `chat_high` (24 steps) | MXINT8 | 72 | 72 | 1.39 |
+| `chat_high` | BF16 | 72 | 72 | 0.89 |
+| `harbor_topk32` (8 steps, top-k 32) | MXINT8 | 24 | 22 | 1.33 |
+| `harbor_topk32` | BF16 | 22 | 20 | 1.58 |
 
 The differing drafts are near ties of the reference (within 1.0 of its
-best). With the BF16 head, `chat_high` matched in all 72 rows (largest
-difference 0.88). `harbor_topk32` lowers the MTP's top-k to 32 as the
-trunk's, which the module was not trained for; its drafts are mostly
-rejected.
+best). `harbor_topk32` lowers the MTP's top-k to 32 as the trunk's, which
+the module was not trained for; its drafts are mostly rejected.
 
 The test then decodes each case speculatively, teacher-forced: it drafts
 with the runner's cut (section 9.1 of the spec), verifies the anchor and the
 drafts in one pass and keeps the drafts that are the reference's next
 tokens. Every kept row's logits, and the frontier's after the rollback of
-the rest, must equal the one-token passes bit for bit; they do. `chat_high`
-keeps all 17 drafts of its 6 passes, `harbor_topk32` 2 of 9.
+the rest, must equal the one-token passes bit for bit; they do, with both
+kinds of weights. `chat_high` keeps all 17 drafts of its 6 passes,
+`harbor_topk32` 2 of 9.
 
 Through the server, the same requests with and without `--speculative mtp`
 gave identical answers: four greedy chats of 256 tokens, two sampled ones
@@ -238,34 +309,32 @@ earlier ones):
 
 | Drafts per round | Depth 1 | Depth 2 | Depth 3 | Drafts kept per round |
 | --- | ---: | ---: | ---: | ---: |
-| 1 | 64 % (402/620) | | | 0.65 |
-| 3 | 63 % (298/475) | 56 % (167/296) | 49 % (82/167) | 1.15 |
-| up to 3, cut at 0.7 (default) | 62 % (318/509) | 58 % (138/238) | 58 % (57/99) | 1.01 of 1.79 drafted |
+| 1 | 63 % (394/627) | | | 0.63 |
+| 3 | 61 % (292/476) | 58 % (170/291) | 50 % (84/169) | 1.15 |
+| up to 3, cut at 0.7 (default) | 60 % (311/515) | 59 % (139/235) | 60 % (56/94) | 0.98 of 1.79 drafted |
 
-With three drafts per round, the code prompt has the highest acceptance
-(74 % at depth 1), the German explanation the lowest (57 %). Speeds are in
+These are the default MXINT8 weights. With 0.2.0 (BF16 weights, drafts
+from an MXFP8 copy of the head) the rates were within two points of these
+(64 %; 63, 56 and 49 %; 62, 58 and 58 %). With
+three drafts per round, the code prompt has the highest acceptance (67 % at
+depth 1), the German grammar question the lowest (57 %). Speeds are in
 [BENCHMARKS.md](BENCHMARKS.md#multi-token-prediction).
 
 ### Functional suites with drafting
 
-Every suite of the text runs above ran again with `--speculative mtp`, on
-Gufo 0.43.0 with the code of 0.2.0, the same batches and server options.
-Every result and failure was the same as without drafting, except:
-
-- `discovery`, `openai-count-tokens` and `messages-image-counts` fail with
-  `--expected-input-modalities text`, because 0.2.0 loads the vision
-  encoder by default and the server advertises image input. With
-  `text,image` all three pass with drafting.
-- `prefill-scheduling` passes with drafting. The short request's 24 tokens
-  (21 of them reasoning) took 10 rounds, with 14 of 20 drafts kept, so its
-  text arrived while the 8,861-token prompt was still in prefill. Without
-  drafting it fails (above). The pass depends on how many drafts the model
-  accepts.
+Every suite of the text runs above but `cache-pressure` ran again with
+`--speculative mtp`, on Gufo 0.43.0 with the code of 0.3.0, the same batches
+and server options.
+Every result and failure was the same as without drafting, except
+`prefill-scheduling`, which passes with drafting: the short request's 24
+tokens (21 of them reasoning) took 11 rounds, with 13 of 21 drafts kept, so
+its text arrived while the 8,861-token prompt was still in prefill. Without
+drafting it fails (above). The pass depends on how many drafts the model
+accepts; it passed the same way with 0.2.0.
 
 The cache suites (`cache` with its ten parts, `cache-edits`, `cache-depth`,
 `cache-concurrency`, `cache-stalls`, `cache-bridge`) pass with the MTP
-module's rows in the cached state. The 14 ctests pass on 0.43.0; on 0.41.0
-the extension builds and serves the same text with and without drafting.
+module's rows in the cached state.
 
 ## Images
 
@@ -320,11 +389,15 @@ python3 tools/reference/forward.py "$M" --chat-file tools/reference/prompts/need
 python3 tools/reference/forward.py "$M" --chat "Explain in two sentences why the sky is blue." \
   --effort high --generate 24 --save chat_high.safetensors
 
-# In a Gufo build with this extension:
-mistral5_forward_probe "$M" needle.safetensors --steps 16
-mistral5_forward_probe "$M" chat_high.safetensors --steps 1 --dump trace.safetensors
+# In a Gufo build with this extension (--weights mxint8 is the default):
+mistral5_forward_probe "$M" needle.safetensors --steps 16 --weights bf16
+mistral5_forward_probe "$M" chat_high.safetensors --steps 1 --weights bf16 --dump trace.safetensors
 python3 tools/reference/forward.py "$M" --check-blocks trace.safetensors
 GUFO_MISTRAL5_MODEL="$M" ctest -R '^mistral5\.'
+
+# MXINT8 against BF16 weights over texts (each file's first 2,048 tokens):
+mistral5_weights_probe "$M" --weights bf16 --save bf16.bin docs.md main.cpp test_runner.py gpl3.txt
+mistral5_weights_probe "$M" --weights mxint8 --compare bf16.bin docs.md main.cpp test_runner.py gpl3.txt
 
 # Images: the reference with an image file, then the probe with the
 # reference's rows and with the GPU encoder's.
@@ -346,11 +419,11 @@ python3 tests/functional/run.py --output build/functional/mistral5 \
   --sampling-preset provider --thinking-off-reasons --record-baseline \
   --expected-input-modalities text --suite all -- \
   build/gufo serve llm --model "$M" --context 32768 --sessions 4 --no-vision
-# With drafting (the encoder loaded):
+# With drafting:
 python3 tests/functional/run.py --output build/functional/mistral5-mtp \
   --sampling-preset provider --thinking-off-reasons --record-baseline \
-  --expected-input-modalities text,image --suite all -- \
-  build/gufo serve llm --model "$M" --context 32768 --sessions 4 --speculative mtp
+  --expected-input-modalities text --suite all -- \
+  build/gufo serve llm --model "$M" --context 32768 --sessions 4 --no-vision --speculative mtp
 # The image suites:
 python3 tests/functional/run.py --output build/functional/mistral5-images \
   --sampling-preset provider --thinking-off-reasons --record-baseline \

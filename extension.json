@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "name": "mistral5",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "api_version": ">= 0.3.76",
   "depends": [],
   "platforms": ["linux"],
@@ -22,7 +22,8 @@
     "mistral5_vision_encoder_test": { "requires": ["hip", "testing"], "role": "test" },
     "mistral5_products_test": { "requires": ["hip", "testing"], "role": "test" },
     "mistral5_forward_probe": { "requires": ["hip", "testing"], "role": "test" },
-    "mistral5_mtp_bench": { "requires": ["hip", "testing"], "role": "test" }
+    "mistral5_mtp_bench": { "requires": ["hip", "testing"], "role": "test" },
+    "mistral5_weights_probe": { "requires": ["hip", "testing"], "role": "test" }
   },
   "providers": [
     {
@@ -42,6 +43,13 @@
       "commands": ["serve", "prompt", "chat", "bench"],
       "providers": ["mistral5-nano"],
       "help": "Leave out the vision encoder (3.2 GiB of weights, 0.6 GiB of scratch); requests with images are then refused"
+    },
+    {
+      "name": "--bf16-weights",
+      "type": "boolean",
+      "commands": ["serve", "prompt", "chat", "bench"],
+      "providers": ["mistral5-nano"],
+      "help": "Keep the checkpoint's BF16 matrices as stored (the reference's arithmetic) instead of as MXINT8 copies: 2.6 GiB more memory, slower decoding"
     },
     {
       "name": "--mtp-drafts",

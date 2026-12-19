@@ -6,7 +6,6 @@
 #include <cstring>
 #include <gufo/ext/experimental/managed_alloc.hpp>
 #include <stdexcept>
-#include <type_traits>
 #include <utility>
 
 #include "checkpoint.hpp"
@@ -101,7 +100,8 @@ std::shared_ptr<Model> Model::Load(const std::string& model_root,
     return nullptr;
   }
   m->device_ = rocm::DeviceModel::Upload(*weights, *m->source_, c,
-                                         options.mtp_drafts > 0, error);
+                                         options.mtp_drafts > 0,
+                                         options.bf16_weights, error);
   if (!m->device_)
     return nullptr;
   if (options.vision) {
@@ -131,12 +131,8 @@ rocm::ProductScratch ProductScratchSize(const rocm::DeviceModel& dm,
                                   rocm::ProductCounters(rows, launch_copies));
   };
   const auto dense = [&](const auto& w) {
-    constexpr auto format =
-        std::is_same_v<std::decay_t<decltype(w)>, rocm::Bf16Matrix>
-            ? rocm::WeightFormat::kBf16
-            : rocm::WeightFormat::kMxfp8;
     if (w.rows > 0)
-      add(format, w.rows, w.cols, 1, 1);
+      add(rocm::FormatOf(w), w.rows, w.cols, 1, 1);
   };
   const int slots = static_cast<int>(c.moe.experts_per_token);
   const int assignments = static_cast<int>(kMaxPassTokens) * slots;
@@ -185,10 +181,23 @@ rocm::ProductScratch ProductScratchSize(const rocm::DeviceModel& dm,
 
 }  // namespace
 
+std::size_t AttentionQueryChunk(std::uint32_t max_context,
+                                std::uint32_t top_k) {
+  const std::size_t per_query =
+      sizeof(float) *
+          (rocm::kIndexQueryFloats + static_cast<std::size_t>(max_context) +
+           static_cast<std::size_t>(
+               rocm::AttentionChunks(static_cast<int>(top_k))) *
+               rocm::kAttnPartialFloats) +
+      sizeof(std::int32_t) * top_k;
+  const std::size_t fit = kAttentionScratchBytes / per_query / 32 * 32;
+  return std::clamp<std::size_t>(fit, 32, 256);
+}
+
 std::size_t Model::SessionBytes(std::uint32_t max_context) const {
   const Config& c = config_;
   const std::size_t t = kMaxPrefillPassTokens;
-  const std::size_t q = kAttentionQueryChunk;
+  const std::size_t q = AttentionQueryChunk(max_context, c.dsa.top_k);
   const std::size_t h = c.hidden_size;
   const std::size_t slots = c.moe.experts_per_token;
   const std::size_t ffn =
@@ -349,7 +358,7 @@ std::unique_ptr<Session> Model::CreateSession(std::uint32_t max_context,
   Session::State& st = *s->state_;
   const Config& c = config_;
   const std::size_t t = kMaxPrefillPassTokens;
-  const std::size_t q = kAttentionQueryChunk;
+  const std::size_t q = AttentionQueryChunk(max_context, c.dsa.top_k);
   const std::size_t h = c.hidden_size;
   const std::size_t slots = c.moe.experts_per_token;
   const std::size_t ffn =
@@ -669,10 +678,7 @@ bool Session::RunPass(std::span<const std::int32_t> tokens,
                            .kind = kind};
     // The matrix-core products, whose outputs do not depend on the number
     // of rows (gemm.hpp).
-    if constexpr (std::is_same_v<std::decay_t<decltype(w)>, rocm::Bf16Matrix>)
-      check(rocm::ProductBf16(w, args, st.scratch, s));
-    else
-      check(rocm::ProductMxfp8(w, args, st.scratch, s));
+    check(rocm::Product(w, args, st.scratch, s));
   };
 
   check(rocm::EmbedStreams(dm.embeddings(), st.tokens, st.streams, t, s));
@@ -748,13 +754,13 @@ bool Session::RunPass(std::span<const std::int32_t> tokens,
       check(rocm::AttentionAppend(args, s));
       // The queries in chunks: every key of the pass is in the cache, and a
       // query sees those up to its own position.
-      for (int first = 0; first < t;
-           first += static_cast<int>(kAttentionQueryChunk)) {
+      const int query_chunk =
+          static_cast<int>(AttentionQueryChunk(max_context_, c.dsa.top_k));
+      for (int first = 0; first < t; first += query_chunk) {
         const auto f = static_cast<std::size_t>(first);
         rocm::AttentionArgs part = args;
         part.position = args.position + first;
-        part.tokens =
-            std::min(t - first, static_cast<int>(kAttentionQueryChunk));
+        part.tokens = std::min(t - first, query_chunk);
         part.qkv = st.qkv + f * rocm::kAttnQkv;
         part.index_kw = st.index_kw + f * (rocm::kIndexDim + rocm::kIndexHeads);
         part.index_q = st.index_q + f * rocm::kIndexHeads * rocm::kIndexDim;
@@ -907,10 +913,7 @@ hipError_t Session::MtpRows(const std::int32_t* tokens,
                            .out = out,
                            .out_stride = out_stride,
                            .kind = kind};
-    if constexpr (std::is_same_v<std::decay_t<decltype(w)>, rocm::Bf16Matrix>)
-      check(rocm::ProductBf16(w, args, st.scratch, s));
-    else
-      check(rocm::ProductMxfp8(w, args, st.scratch, s));
+    check(rocm::Product(w, args, st.scratch, s));
   };
   const auto at = [h](std::uint16_t* rows, int r) {
     return rows + static_cast<std::size_t>(r) * h;

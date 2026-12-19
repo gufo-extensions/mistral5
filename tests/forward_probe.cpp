@@ -2,6 +2,7 @@
 //
 //   mistral5_forward_probe MODEL_DIR REFERENCE.safetensors [--steps N]
 //                          [--dump TRACE.safetensors] [--image FILE ...]
+//                          [--weights mxint8|bf16]
 //
 // REFERENCE is a `forward.py --save` file: the prompt and greedy ids, the
 // logits of every pass and the wide-residual streams after every block at
@@ -148,6 +149,7 @@ int main(int argc, char** argv) {
   std::size_t steps = static_cast<std::size_t>(-1);
   std::string dump;
   std::vector<std::string> images;
+  bool bf16_weights = false;
   for (int i = 3; i + 1 < argc; i += 2) {
     const std::string flag = argv[i];
     if (flag == "--steps") {
@@ -156,6 +158,12 @@ int main(int argc, char** argv) {
       dump = argv[i + 1];
     } else if (flag == "--image") {
       images.emplace_back(argv[i + 1]);
+    } else if (flag == "--weights") {
+      bf16_weights = std::string(argv[i + 1]) == "bf16";
+      if (!bf16_weights && std::string(argv[i + 1]) != "mxint8") {
+        std::cerr << "--weights takes mxint8 or bf16\n";
+        return 2;
+      }
     } else {
       std::cerr << "unknown option " << flag << "\n";
       return 2;
@@ -198,8 +206,11 @@ int main(int argc, char** argv) {
     return 2;
   }
   const auto t0 = std::chrono::steady_clock::now();
-  auto model = m5::Model::Load(
-      model_dir, {.max_context = 8192, .vision = !images.empty()}, &error);
+  auto model = m5::Model::Load(model_dir,
+                               {.max_context = 8192,
+                                .vision = !images.empty(),
+                                .bf16_weights = bf16_weights},
+                               &error);
   if (!model) {
     std::cerr << "load failed: " << error << "\n";
     return 1;

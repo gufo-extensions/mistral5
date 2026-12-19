@@ -51,9 +51,13 @@ inline constexpr std::size_t kMaxPassTokens = 8;
 /// Tokens of a prefill pass (matrix products on the matrix cores): Append
 /// runs longer inputs in passes of up to this many tokens.
 inline constexpr std::size_t kMaxPrefillPassTokens = 2048;
-/// Queries of a pass whose sparse attention runs at once (the indexer's
-/// scores take [queries][context] floats).
-inline constexpr std::size_t kAttentionQueryChunk = 32;
+/// Queries of a pass whose sparse attention runs at once, per query the
+/// indexer's scores over the context and the attention's partial sums:
+/// as many as fit kAttentionScratchBytes, a multiple of 32 from 32 to 256.
+/// More at once keep the GPU busier in the selection (one block per query).
+inline constexpr std::size_t kAttentionScratchBytes = std::size_t{64} << 20;
+[[nodiscard]] std::size_t AttentionQueryChunk(std::uint32_t max_context,
+                                              std::uint32_t top_k);
 /// Tokens the runner appends per prefill step: a step leaves the frontier's
 /// logits and is where the cache can take a checkpoint.
 inline constexpr std::size_t kPrefillChunk = kMaxPrefillPassTokens;
@@ -71,6 +75,11 @@ struct ModelOptions {
   /// Most tokens Session::Draft proposes per round; 0 leaves the MTP module
   /// out. At most kMaxPassTokens - 1 (a verify pass is one decode pass).
   std::uint32_t mtp_drafts = 0;
+  /// Keeps the BF16 matrices of the checkpoint (GDP projections, output
+  /// head, routed latent projections, indexer keys) as stored instead of as
+  /// MXINT8 copies (rocm::DenseMatrix): the reference's arithmetic, at 2.6
+  /// GiB more weights, all of them read for every decoded token (2.8 GB).
+  bool bf16_weights = false;
 };
 
 /// Device rows that replace the token embeddings of the `count` positions
@@ -108,6 +117,9 @@ public:
   /// ModelOptions::mtp_drafts: 0 without the MTP module.
   [[nodiscard]] std::uint32_t MtpDrafts() const noexcept {
     return options_.mtp_drafts;
+  }
+  [[nodiscard]] bool Bf16Weights() const noexcept {
+    return options_.bf16_weights;
   }
   /// The vision encoder and projector; null unless ModelOptions::vision.
   [[nodiscard]] const rocm::DeviceVision* vision() const noexcept {

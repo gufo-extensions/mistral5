@@ -1,6 +1,7 @@
 // The HIP trunk against the CPU reference, and against itself.
 //
-//   mistral5_forward_test [MODEL]  (default: $GUFO_MISTRAL5_MODEL)
+//   mistral5_forward_test [--weights mxint8|bf16] [MODEL]
+//                         (default: $GUFO_MISTRAL5_MODEL)
 //
 // Every case of tests/fixtures/forward_golden.json
 // (tools/reference/forward.py --fixture) appends its prompt, then the
@@ -59,6 +60,9 @@ namespace {
 // products gave 0.55 and 1.09. The per-block comparison of
 // tools/reference/forward.py --check-blocks measures precision. The two
 // greedy flips in a 60-step chat run had reference gaps of 0.14 and 0.40.
+// The MXINT8 copies of the BF16 matrices (the default weights) gave 0.68
+// (chat_high) and 1.19 (harbor_topk32) on 2026-12-18, so both kinds of
+// weights are held to the same limits.
 constexpr float kTieMargin = 1.0F;
 constexpr float kLogitTolerance = 2.0F;
 /// MTP drafts per step, the module's training depth.
@@ -356,8 +360,17 @@ void RunCase(m5::Model& model, const Case& c) {
 
 int main(int argc, char** argv) {
   try {
+    bool bf16_weights = false;
+    int arg = 1;
+    if (argc > arg + 1 && std::string(argv[arg]) == "--weights") {
+      const std::string weights = argv[arg + 1];
+      Check(weights == "bf16" || weights == "mxint8",
+            "--weights takes mxint8 or bf16");
+      bf16_weights = weights == "bf16";
+      arg += 2;
+    }
     const char* model_dir =
-        argc > 1 ? argv[1] : std::getenv("GUFO_MISTRAL5_MODEL");
+        argc > arg ? argv[arg] : std::getenv("GUFO_MISTRAL5_MODEL");
     if (model_dir == nullptr || *model_dir == '\0') {
       std::cout << "SKIP: GUFO_MISTRAL5_MODEL is not set\n";
       return 77;
@@ -370,15 +383,18 @@ int main(int argc, char** argv) {
       by_top_k[c.index_top_k].push_back(&c);
     for (const auto& [top_k, group] : by_top_k) {
       std::string error;
-      auto model = m5::Model::Load(
-          model_dir,
-          {.max_context = 8192, .index_top_k = top_k, .mtp_drafts = kDrafts},
-          &error);
+      auto model = m5::Model::Load(model_dir,
+                                   {.max_context = 8192,
+                                    .index_top_k = top_k,
+                                    .mtp_drafts = kDrafts,
+                                    .bf16_weights = bf16_weights},
+                                   &error);
       Check(model != nullptr, "load failed: " + error);
       for (const Case* c : group)
         RunCase(*model, *c);
     }
-    std::cout << "mistral5 forward: " << cases.size()
+    std::cout << "mistral5 forward (" << (bf16_weights ? "BF16" : "MXINT8")
+              << " weights): " << cases.size()
               << " cases match the reference\n";
     return 0;
   } catch (const std::exception& failure) {

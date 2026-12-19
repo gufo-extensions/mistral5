@@ -11,7 +11,7 @@
   },
   "variants": {
     "default": {
-      "label": "MXFP4/MXFP8",
+      "label": "MXFP4/MXFP8/MXINT8",
       "requires": [
         "gguf"
       ]

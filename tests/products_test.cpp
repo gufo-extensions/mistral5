@@ -1,17 +1,18 @@
 // The matrix products of kernels/rocm/gemm.hpp without the model.
 //
 //   mistral5_products_test check
-//   mistral5_products_test bench [ROWS [REPEATS]]
+//   mistral5_products_test bench [ROWS [REPEATS [mxint8|bf16]]]
 //
-// check: random BF16, MXFP8 and MXFP4 matrices (scales across the E8M0
-// range, zero and subnormal codes) against a double-precision reference,
+// check: random BF16, MXFP8, MXINT8 and MXFP4 matrices (scales across the
+// E8M0 range, zero and subnormal codes) against a double-precision reference,
 // and every activation row's outputs bit-identical whatever the number of
 // rows in the product (one row, the decode kernel's widths and the prefill
 // kernel's).
 //
 // bench: the trunk's products at Mistral 5 Nano's shapes with ROWS rows
 // (default 1), each timed over distinct copies of its weights (at least
-// 128 MB, more than Strix Halo's 32 MB MALL), and their sum per token.
+// 128 MB, more than Strix Halo's 32 MB MALL), and their sum per token; the
+// checkpoint's BF16 matrices as MXINT8 (default) or BF16.
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -220,11 +221,37 @@ struct Scratch {
 
 // ------------------------------------------------------------------ check
 
-enum class Kind { kBf16, kMxfp8 };
+enum class Kind {
+  kBf16,
+  kMxfp8,
+  kMxint8,
+  /// Bench shapes: a BF16 matrix of the checkpoint, kMxint8 or kBf16.
+  kDense,
+};
 
 rocm::WeightFormat FormatOf(Kind k) {
-  return k == Kind::kBf16 ? rocm::WeightFormat::kBf16
-                          : rocm::WeightFormat::kMxfp8;
+  switch (k) {
+    case Kind::kBf16:
+      return rocm::WeightFormat::kBf16;
+    case Kind::kMxfp8:
+      return rocm::WeightFormat::kMxfp8;
+    default:
+      return rocm::WeightFormat::kMxint8;
+  }
+}
+
+/// E8M0 scales for MXINT8 codes: the checkpoint's range, with `extremes`
+/// some down to the smallest the widening takes (2^-126) and up to 2^73.
+std::vector<std::uint8_t> RandomInt8Scales(std::size_t count, bool extremes) {
+  static constexpr std::uint8_t kEdges[] = {1, 2, 3, 5, 8, 10, 150, 180, 200};
+  std::uniform_int_distribution<int> normal(112, 126);
+  std::uniform_int_distribution<int> pick(0, 99);
+  std::uniform_int_distribution<int> edge(0, sizeof(kEdges) - 1);
+  std::vector<std::uint8_t> v(count);
+  for (auto& e : v)
+    e = static_cast<std::uint8_t>(extremes && pick(rng) < 10 ? kEdges[edge(rng)]
+                                                             : normal(rng));
+  return v;
 }
 
 struct DenseCase {
@@ -254,6 +281,13 @@ int CheckDense(const DenseCase& c, hipStream_t stream) {
     for (std::size_t i = 0; i < n; ++i)
       w_ref[i] = Bf16ToF32(w[i]);
     codes = UploadPitched(w, c.rows, c.cols * 2, &pitch);
+  } else if (c.kind == Kind::kMxint8) {
+    const auto w = RandomBytes(n);
+    const auto e = RandomInt8Scales(n / 32, c.extremes);
+    for (std::size_t i = 0; i < n; ++i)
+      w_ref[i] = (static_cast<int>(w[i]) - 128) * E8m0(e[i / 32]);
+    codes = UploadPitched(w, c.rows, c.cols, &pitch);
+    scales.Upload(e);
   } else {
     const auto w = RandomE4m3(n, c.subnormal);
     const auto e = RandomScales(n / 32, c.extremes);
@@ -284,6 +318,15 @@ int CheckDense(const DenseCase& c, hipStream_t stream) {
                  c.cols, pitch / 2},
                 args, scratch.view(), stream),
             "ProductBf16");
+    else if (c.kind == Kind::kMxint8)
+      Check(rocm::ProductDense({.format = rocm::WeightFormat::kMxint8,
+                                .data = codes.get(),
+                                .exponents = scales.get(),
+                                .rows = c.rows,
+                                .cols = c.cols,
+                                .pitch = pitch},
+                               args, scratch.view(), stream),
+            "ProductDense");
     else
       Check(
           rocm::ProductMxfp8({codes.get(), scales.get(), c.rows, c.cols, pitch},
@@ -557,6 +600,10 @@ int RunCheck() {
       {"mxfp8 3 splits", Kind::kMxfp8, 1600, 3072, true},
       {"mxfp8 one split", Kind::kMxfp8, 4096, 3072, true},
       {"mxfp8 subnormal codes", Kind::kMxfp8, 512, 1024, false, true},
+      {"mxint8 16 splits", Kind::kMxint8, 200, 4096, true},
+      {"mxint8 3 splits", Kind::kMxint8, 1600, 3072, true},
+      {"mxint8 one split", Kind::kMxint8, 4096, 3072, true},
+      {"mxint8 768 columns", Kind::kMxint8, 4608, 768, false},
   };
   for (const DenseCase& c : cases)
     failures += CheckDense(c, stream);
@@ -623,25 +670,25 @@ struct BenchShape {
 
 // Per token: 32 GDP blocks, 8 DSA blocks, 28 MoE and 4 dense FFNs.
 constexpr BenchShape kShapes[] = {
-    {"gdp in", Kind::kBf16, 18528, 3072, rocm::ProductOut::kBf16, 32},
-    {"gdp out", Kind::kBf16, 3072, 1536, rocm::ProductOut::kBf16, 32},
+    {"gdp in", Kind::kDense, 18528, 3072, rocm::ProductOut::kBf16, 32},
+    {"gdp out", Kind::kDense, 3072, 1536, rocm::ProductOut::kBf16, 32},
     {"dsa qkv", Kind::kMxfp8, 4608, 3072, rocm::ProductOut::kBf16, 8},
     {"dsa wo", Kind::kMxfp8, 3072, 4096, rocm::ProductOut::kBf16, 8},
     {"dsa index q", Kind::kMxfp8, 512, 3072, rocm::ProductOut::kBf16, 8},
-    {"dsa index kw", Kind::kBf16, 132, 3072, rocm::ProductOut::kBf16, 8},
+    {"dsa index kw", Kind::kDense, 132, 3072, rocm::ProductOut::kBf16, 8},
     {"router", Kind::kBf16, 512, 3072, rocm::ProductOut::kF32, 28},
-    {"latent down", Kind::kBf16, 768, 3072, rocm::ProductOut::kBf16, 28},
-    {"latent up", Kind::kBf16, 3072, 768, rocm::ProductOut::kBf16, 28},
+    {"latent down", Kind::kDense, 768, 3072, rocm::ProductOut::kBf16, 28},
+    {"latent up", Kind::kDense, 3072, 768, rocm::ProductOut::kBf16, 28},
     {"shared w1", Kind::kMxfp8, 4096, 3072, rocm::ProductOut::kBf16ClampedRelu2,
      28},
     {"shared w2", Kind::kMxfp8, 3072, 4096, rocm::ProductOut::kBf16, 28},
     {"dense w1", Kind::kMxfp8, 12288, 3072, rocm::ProductOut::kBf16ClampedRelu2,
      4},
     {"dense w2", Kind::kMxfp8, 3072, 12288, rocm::ProductOut::kBf16, 4},
-    {"head", Kind::kBf16, 262144, 3072, rocm::ProductOut::kF32, 1},
+    {"head", Kind::kDense, 262144, 3072, rocm::ProductOut::kF32, 1},
 };
 
-int RunBench(int rows, int repeats) {
+int RunBench(int rows, int repeats, Kind dense) {
   hipStream_t stream;
   Check(hipStreamCreate(&stream), "stream");
   Timer timer(stream, repeats);
@@ -652,7 +699,9 @@ int RunBench(int rows, int repeats) {
   DeviceBuffer<std::uint8_t> out(static_cast<std::size_t>(rows) * 262144 * 4);
   std::printf("%d rows, %d repeats, pitch of 4096-byte rows %d\n", rows,
               repeats, rocm::ProductPitch(4096));
-  for (const BenchShape& s : kShapes) {
+  for (BenchShape s : kShapes) {
+    if (s.kind == Kind::kDense)
+      s.kind = dense;
     const std::size_t n = static_cast<std::size_t>(s.rows) * s.cols;
     const double bytes = s.kind == Kind::kBf16 ? 2.0 * n : n * (1.0 + 1.0 / 32);
     const int copies =
@@ -671,10 +720,13 @@ int RunBench(int rows, int repeats) {
       std::memcpy(pattern.data(), w.data(), pattern.size());
       Fill(data.get(), data.size(), pattern);
     } else {
-      Fill(data.get(), data.size(), RandomE4m3(kPatternBytes));
+      Fill(data.get(), data.size(),
+           s.kind == Kind::kMxint8 ? RandomBytes(kPatternBytes)
+                                   : RandomE4m3(kPatternBytes));
       scales.Reset(static_cast<std::size_t>(copies) * (n / 32));
       Fill(scales.get(), scales.size(),
-           RandomScales(kPatternBytes / 32, false));
+           s.kind == Kind::kMxint8 ? RandomInt8Scales(kPatternBytes / 32, false)
+                                   : RandomScales(kPatternBytes / 32, false));
     }
     Scratch scratch;
     scratch.Grow(FormatOf(s.kind), s.rows, s.cols, 1, 1);
@@ -693,6 +745,15 @@ int RunBench(int rows, int repeats) {
                                  s.rows, s.cols, pitch / 2},
                                 args, scratch.view(), stream),
               "ProductBf16");
+      else if (s.kind == Kind::kMxint8)
+        Check(rocm::ProductDense({.format = rocm::WeightFormat::kMxint8,
+                                  .data = data.get() + c * data_bytes,
+                                  .exponents = scales.get() + c * (n / 32),
+                                  .rows = s.rows,
+                                  .cols = s.cols,
+                                  .pitch = pitch},
+                                 args, scratch.view(), stream),
+              "ProductDense");
       else
         Check(rocm::ProductMxfp8(
                   {data.get() + c * data_bytes, scales.get() + c * (n / 32),
@@ -704,7 +765,10 @@ int RunBench(int rows, int repeats) {
     token_bytes += bytes * s.per_token;
     std::printf(
         "%-14s %6d x %-6d %5s %2d seg %9.1f us %7.1f GB/s  x%-2d %7.2f ms\n",
-        s.name, s.rows, s.cols, s.kind == Kind::kBf16 ? "bf16" : "mxfp8",
+        s.name, s.rows, s.cols,
+        s.kind == Kind::kBf16    ? "bf16"
+        : s.kind == Kind::kMxfp8 ? "mxfp8"
+                                 : "mxint8",
         rocm::ProductSplits(FormatOf(s.kind), s.rows, s.cols, 1), seconds * 1e6,
         bytes / seconds / 1e9, s.per_token, seconds * s.per_token * 1e3);
   }
@@ -815,14 +879,16 @@ int main(int argc, char** argv) {
     if (mode == "bench") {
       const int rows = argc > 2 ? std::atoi(argv[2]) : 1;
       const int repeats = argc > 3 ? std::atoi(argv[3]) : 50;
+      const std::string weights = argc > 4 ? argv[4] : "mxint8";
       Require(rows >= 1 && rows * 10 <= rocm::kMaxGroupedAssignments &&
-                  repeats >= 1,
+                  repeats >= 1 && (weights == "mxint8" || weights == "bf16"),
               "bad arguments");
-      return RunBench(rows, repeats);
+      return RunBench(rows, repeats,
+                      weights == "bf16" ? Kind::kBf16 : Kind::kMxint8);
     }
-    std::fprintf(
-        stderr,
-        "usage: mistral5_products_test check | bench [ROWS [REPEATS]]\n");
+    std::fprintf(stderr,
+                 "usage: mistral5_products_test check | bench [ROWS [REPEATS "
+                 "[mxint8|bf16]]]\n");
     return 2;
   } catch (const std::exception& e) {
     std::fprintf(stderr, "mistral5_products_test: %s\n", e.what());

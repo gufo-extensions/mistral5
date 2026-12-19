@@ -3,7 +3,7 @@
 A Gufo source extension for Mistral 5 Nano Preview (`mistralai/NemoChonk-Nano-95B-A7B-Preview`,
 95.2B parameters, 6.7B active per token) on AMD Strix Halo (`gfx1151`).
 
-> **Status:** 0.2.0 builds against Gufo 0.43.0 (extension
+> **Status:** 0.3.0 builds against Gufo 0.43.0 (extension
 > API 0.3). The model runs through `gufo serve llm`: chat with reasoning,
 > images, tool calls, structured output, drafting with the model's own
 > multi-token prediction module, and Gufo's prompt cache. Not yet: decoding
@@ -17,7 +17,7 @@ A Gufo source extension for Mistral 5 Nano Preview (`mistralai/NemoChonk-Nano-95
 | Extension | `mistral5` |
 | Provider | `mistral5-nano` (`text_generation`, text and image input) |
 | Model ID | `mistral-5-nano` |
-| Weights | Mistral's checkpoint as published: `params.json`, `tekken.json`, `consolidated-*.safetensors` (MXFP4 routed experts, FP8-grid BF16 projections with block scales) |
+| Weights | Mistral's checkpoint as published: `params.json`, `tekken.json`, `consolidated-*.safetensors` (MXFP4 routed experts, FP8-grid BF16 projections with block scales, BF16 matrices loaded as MXINT8 by default) |
 
 GGUF files are not supported yet: the llama.cpp conversion of this model is
 still changing. Support follows once its format is settled.
@@ -35,20 +35,43 @@ Gufo can also build the extension in: see [Build and test](#build-and-test).
 (`models.lock.json`); `--model` also takes a checkpoint directory. The server
 names the model `mistral-5-nano` (unless `--served-model-name` sets another
 name). The context defaults to 131,072 tokens. With four
-sessions of 32,768 tokens, the server holds about 59 GiB of GPU memory for
-the text model; the vision encoder adds 3.7 GiB (`--no-vision` leaves it
+sessions of 32,768 tokens, the server holds about 57 GiB of GPU memory for
+the text model; the vision encoder adds 3.9 GiB (`--no-vision` leaves it
 out).
 
-On Strix Halo, a release build decodes 22.6 tokens per second (20.7 behind
-131,072 cached tokens) and reads a 2,048-token prompt at 1,316 tokens per
-second (489 behind 131,072 cached tokens). Loading from cold files takes
-24 seconds. With [multi-token prediction](#multi-token-prediction)
-(`--speculative mtp`), greedy chat decodes at 31 to 36 tokens per second.
-Several users share the decode rate: the runner decodes them in turn.
+On Strix Halo, a release build decodes 30.9 tokens per second (27.4 behind
+131,072 cached tokens) and reads a 2,048-token prompt at 1,642 tokens per
+second (994 behind 131,072 cached tokens). Behind a conversation of 31,522
+cached tokens, a new message of 2,048 tokens gets its first token after
+1.5 s (0.49 s for 512 tokens), and the answer decodes at 30.3 tokens per
+second. Loading from cold files takes 36 seconds. With
+[multi-token prediction](#multi-token-prediction) (`--speculative mtp`),
+greedy chat decodes at 37 to 44 tokens per second. Several users share the
+decode rate: the runner decodes them in turn.
 Details are in
 [BENCHMARKS.md](docs/models/mistral-5-nano/BENCHMARKS.md); numerical checks
 against the reference and Gufo's functional suites are in
 [QUALITY.md](docs/models/mistral-5-nano/QUALITY.md).
+
+## Weights
+
+```sh
+gufo serve llm --model mistral-5-nano --bf16-weights
+```
+
+Besides the MXFP4 experts and the projections with FP8 block scales, the
+checkpoint stores BF16 matrices: the GDP projections, the routed experts'
+latent projections, the indexer's key projection and the output head
+(5.4 GiB). Decoding reads all of them for every token. By
+default the extension loads them as MXINT8 copies (2.8 GiB): 8-bit integers
+with a power-of-two scale per 32 weights, rounded to nearest. Decoding is
+then 35 % faster and the server holds 2.6 GiB less. Against the BF16
+weights, the most likely next token agrees at 98.9 % of the positions of
+four texts of 2,048 tokens, the mean KL divergence of the next-token
+distributions is 0.001, and the perplexity of the texts rises from 2.267 to
+2.270 (QUALITY.md, [MXINT8 weights](docs/models/mistral-5-nano/QUALITY.md#mxint8-weights)).
+`--bf16-weights` keeps the BF16 matrices as stored, with the reference's
+arithmetic.
 
 ## Images
 
@@ -95,19 +118,21 @@ are those of decoding without drafts, for greedy and sampled requests alike
 
 - A round stops early once the product of the drafts' probabilities under
   the MTP module falls below 0.7, so unpredictable text costs few drafts.
-- The drafts are read from an MXFP8 copy of the output head (half the
-  head's 1.6 GB per draft step); the check uses the BF16 head.
+- The drafts read the same MXINT8 output head as the checks. With
+  `--bf16-weights` they read an MXINT8 copy of it (0.8 GB per draft step
+  instead of 1.6 GB); the checks use the BF16 head.
 - Speed on Strix Halo (release build, one session, HTTP): greedy chats of
-  256 tokens decode at 30.7 to 36.2 tokens per second instead of 22.8,
-  sampled ones (temperature 0.8) at 28.2 and 36.6, a short tool call at
-  40.3; with `--mtp-drafts 1`, 29.3 to 33.3
+  256 tokens decode at 37.2 to 44.4 tokens per second instead of 31.5 to 31.9,
+  sampled ones (temperature 0.8) at 33.8 and 43.5, a short tool call at
+  48.2; with `--mtp-drafts 1`, 38.1 to 39.9
   ([BENCHMARKS.md](docs/models/mistral-5-nano/BENCHMARKS.md#multi-token-prediction)).
-  In greedy chat the model accepts about 64 % of the first drafts and 1.0
+  In greedy chat the model accepts about 60 % of the first drafts and 1.0
   drafts per round in total; code is drafted best.
 - The first token waits for the first round's check: the time to the first
-  token grows by about 80 ms.
-- Memory: the module, the MXFP8 head and their scratch take 2.7 GiB more,
-  and each session about 0.1 GiB (at 32,768 tokens).
+  token grows by about 60 ms.
+- Memory: the module and its scratch take 1.8 GiB more (with
+  `--bf16-weights` also the head's MXINT8 copy, 2.6 GiB in all), and each
+  session about 0.1 GiB (at 32,768 tokens).
 
 Its checks against the reference and the acceptance per draft depth are in
 [QUALITY.md](docs/models/mistral-5-nano/QUALITY.md#multi-token-prediction).
@@ -134,8 +159,10 @@ mistral-common.
 
 - Weights: the routed experts stay MXFP4 as published. The projections with
   FP8 block scales are rounded to e4m3 at load, as vLLM does, and kept as
-  MXFP8. The GDP projections, routers, latent projections, the indexer's
-  key projection, the embedding and the head stay BF16.
+  MXFP8. The other matrices of the products (GDP projections, latent
+  projections, the indexer's key projection, the head) become MXINT8, or
+  stay BF16 with `--bf16-weights`. The routers and the embedding stay BF16.
+  MXFP8 and MXINT8 values widen exactly to BF16 in the kernels.
 - Matrix products: one family of WMMA kernels for every pass width. Up to 16
   rows (and up to 8 tokens' routed experts), a decode kernel reads each
   weight row once per pass. Above that, a prefill kernel works in blocks of
@@ -165,7 +192,7 @@ mistral-common.
   output at a few tokens get no text. Most of Gufo's functional suites that
   fail do so for this reason (QUALITY.md lists every result).
 - Several users share one decode rate: the runner decodes them one step each,
-  in turn, about 22.6 tokens per second in total (more with drafting, which
+  in turn, about 31 tokens per second in total (more with drafting, which
   each session does in its own turn).
 - Beside decoding sessions, a prompt's 2,048-token pass runs in up to four
   groups of blocks, so the others wait up to about 0.7 s between tokens.
@@ -179,7 +206,7 @@ mistral-common.
   pixels can differ slightly from Pillow's decoder.
 - Drafting is opt-in (`--speculative mtp`) and pays off less for text the
   module predicts badly; see the acceptance in QUALITY.md. With drafting,
-  the first token comes about 80 ms later: it is sent with the first
+  the first token comes about 60 ms later: it is sent with the first
   round's checked drafts.
 - Not yet supported: GGUF files.
 - The checkpoint is Mistral's preview release.
@@ -197,7 +224,7 @@ cmake --build build/mistral5 --target gufo mistral5_config_test mistral5_probe_t
 GUFO_MISTRAL5_MODEL=/models/mistral-5-nano ctest --test-dir build/mistral5 -R '^mistral5\.'
 ```
 
-All 14 tests pass. Tests labeled `external-model` skip (exit 77) without `GUFO_MISTRAL5_MODEL`.
+All 15 tests pass. Tests labeled `external-model` skip (exit 77) without `GUFO_MISTRAL5_MODEL`.
 The fixtures in `tests/fixtures/` are written by the scripts in
 `tools/reference/`: the tokenizer and chat fixtures with mistral-common
 2.0.0rc1 (and `opencv-python-headless` for images), the MXFP8 digests and
@@ -216,6 +243,10 @@ or files. `mistral5.forward` also checks the MTP module's drafts against
 `forward.py --mtp` and that speculative decoding equals one-token decoding
 bit for bit; `mistral5_mtp_bench MODEL [--drafts N] [--confidence C]`
 (built on request) measures drafting speed and acceptance.
+`mistral5.forward` runs with the BF16 matrices, `mistral5.forward_mxint8`
+with their MXINT8 copies; `mistral5_weights_probe MODEL --weights
+mxint8|bf16 (--save FILE | --compare FILE) TEXT...` (built on request)
+compares the two over texts.
 
 ## Tokenizer and chat format
 
@@ -234,11 +265,20 @@ or its tool grammars differ from the reference (tool schema numbers,
 
 | Extension | Gufo | Extension API |
 | --- | --- | --- |
+| 0.3.0 | `b4ffa663` (0.43.0) | 0.3.111 |
 | 0.2.0 | `b4ffa663` (0.43.0) | 0.3.111 |
 | 0.1.0 | `b4ffa663` (0.43.0) | 0.3.111 |
 
 ## Release history
 
+- 0.3.0 (2026-12-19): the checkpoint's BF16 matrices load as MXINT8 copies by
+  default (`--bf16-weights` keeps them): decoding 35 % faster, 2.6 GiB
+  less memory. The MTP drafts read the trunk's head. Faster prefill (2,048
+  new tokens behind 31,522 cached ones: 1.49 instead of 2.39 s): attention
+  over more queries at once, the dense products' tiles grouped
+  for the cache, a pipelined routed-expert product, the GDP convolution and
+  the recurrence's inputs over many tokens in parallel, the indexer's scores
+  in query tiles and its top-k selection from registers.
 - 0.2.0 (2026-12-18): image input with Mistral's vision encoder on
   the GPU, loaded by default (`--no-vision` leaves it out). Drafting with
   the model's multi-token prediction module (`--speculative mtp`,

@@ -35,8 +35,8 @@
   "referenceName": "llama.cpp",
   "rows": {
     "default": {
-      "command": "gufo serve --port 59819 --sessions 1 llm --model 9cd610c3f4de49ebdaed5ca745acee74757713d6 --context 131072 --served-model-name bench --think off --max-pending-per-client 8",
-      "ready_s": 23.801,
+      "command": "gufo serve --port 34653 --sessions 1 llm --model 9cd610c3f4de49ebdaed5ca745acee74757713d6 --context 131072 --served-model-name bench --think off --max-pending-per-client 8",
+      "ready_s": 36.021,
       "ready_s_sd": null,
       "samples": 1
     }
@@ -47,7 +47,7 @@
       "gufo",
       "serve",
       "--port",
-      "59819",
+      "34653",
       "--sessions",
       "1",
       "llm",
@@ -66,7 +66,7 @@
   "source": {
     "buildMode": "nix-release",
     "dirty": true,
-    "revision": "06aea4c2a05a199eb053e10a14ec6ee4b858673f"
+    "revision": "b4ffa663343bc76d565d554a91a4985e8fe005e7"
   },
   "table": "loading",
   "target": "gufo"

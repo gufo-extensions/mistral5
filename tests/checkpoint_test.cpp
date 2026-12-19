@@ -134,7 +134,69 @@ int TestQuant() {
   Check(!m5::QuantizeMxfp8Rows(weights.data(), scales.data(), 2, 64, 32,
                                codes.data(), exponents.data(), &error),
         "a scale that is no power of two");
-  std::cout << "mistral5 quant: " << values.size() << " E4M3 values ok\n";
+
+  // MXINT8: blocks of random magnitudes, a zero block, blocks at and just
+  // past 127 * 2^k, a tiny block and an infinite weight.
+  std::vector<std::uint16_t> blocks;
+  const auto push = [&](float v) {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &v, 4);
+    blocks.push_back(static_cast<std::uint16_t>(bits >> 16));
+  };
+  std::normal_distribution<float> normal(0.0F, 1.0F);
+  for (int b = 0; b < 2000; ++b) {
+    const float magnitude = std::exp2(exponent(random) - 8.0F);
+    for (int i = 0; i < 32; ++i)
+      push(normal(random) * magnitude);
+  }
+  for (int i = 0; i < 32; ++i)
+    push(i % 2 == 0 ? 0.0F : -0.0F);
+  for (const float top : {127.0F / 64.0F, 127.5F / 64.0F, 0.75F, 1e-38F})
+    for (int i = 0; i < 32; ++i)
+      push(i == 7 ? -top : top * static_cast<float>(i) / 40.0F);
+  const std::size_t int8_blocks = blocks.size() / 32;
+  std::vector<std::uint8_t> int8_codes(blocks.size());
+  std::vector<std::uint8_t> int8_exponents(int8_blocks);
+  Check(
+      m5::QuantizeMxint8Rows(blocks.data(), 5, blocks.size() / 5,
+                             int8_codes.data(), int8_exponents.data(), &error),
+      "MXINT8: " + error);
+  for (std::size_t b = 0; b < int8_blocks; ++b) {
+    float amax = 0.0F;
+    for (int i = 0; i < 32; ++i)
+      amax = std::max(amax, std::fabs(m5::FromBf16(blocks[b * 32 + i])));
+    const int k = static_cast<int>(int8_exponents[b]) - 127;
+    const std::string at = "MXINT8 block " + std::to_string(b);
+    if (amax == 0.0F) {
+      Check(k == 0, at + ": zero block scale");
+    } else {
+      Check(amax <= std::ldexp(127.0F, k), at + ": scale too small");
+      Check(k == -126 || amax > std::ldexp(127.0F, k - 1),
+            at + ": scale not the smallest");
+    }
+    for (int i = 0; i < 32; ++i) {
+      const std::size_t j = b * 32 + i;
+      const float w = m5::FromBf16(blocks[j]);
+      const float got = m5::FromMxint8(int8_codes[j], int8_exponents[b]);
+      Check(int8_codes[j] >= 1, at + ": code -128");
+      Check(got == std::ldexp(std::nearbyint(std::ldexp(w, -k)), k),
+            at + ": code of column " + std::to_string(i));
+      std::uint32_t bits = 0;
+      std::memcpy(&bits, &got, 4);
+      Check((bits & 0xFFFFU) == 0, at + ": not a BF16 value");
+    }
+  }
+  const std::size_t edge = int8_blocks - 4;
+  Check(int8_exponents[edge] == 121 && int8_codes[(edge) * 32 + 7] == 1,
+        "MXINT8 at 127 * 2^-6");
+  Check(int8_exponents[edge + 1] == 122, "MXINT8 just past 127 * 2^-6");
+  Check(int8_exponents[edge + 3] == 1, "MXINT8 smallest scale");
+  blocks[5] = 0x7F80;  // +inf
+  Check(!m5::QuantizeMxint8Rows(blocks.data(), 1, 32, int8_codes.data(),
+                                int8_exponents.data(), &error),
+        "an infinite weight");
+  std::cout << "mistral5 quant: " << values.size() << " E4M3 values, "
+            << int8_blocks << " MXINT8 blocks ok\n";
   return 0;
 }
 

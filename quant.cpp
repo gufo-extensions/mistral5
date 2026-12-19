@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <string>
+#include <utility>
 
 namespace gufo::models::mistral5 {
 
@@ -97,6 +99,61 @@ bool QuantizeMxfp8Rows(const void* bf16_weights, const void* f32_scales,
     }
   }
   return true;
+}
+
+bool QuantizeMxint8Rows(const void* bf16_weights, std::size_t rows,
+                        std::size_t cols, std::uint8_t* codes,
+                        std::uint8_t* exponents, std::string* error) {
+  constexpr std::size_t kBlock = 32;
+  const auto fail = [&](std::string message) {
+    if (error != nullptr)
+      *error = std::move(message);
+    return false;
+  };
+  if (cols % kBlock != 0)
+    return fail("columns are not a multiple of 32");
+  const auto* weights = static_cast<const std::uint8_t*>(bf16_weights);
+  const std::size_t blocks = cols / kBlock;
+  float values[kBlock];
+  for (std::size_t r = 0; r < rows; ++r) {
+    for (std::size_t b = 0; b < blocks; ++b) {
+      float amax = 0.0F;
+      for (std::size_t i = 0; i < kBlock; ++i) {
+        std::uint16_t raw = 0;
+        std::memcpy(&raw, weights + (r * cols + b * kBlock + i) * 2, 2);
+        values[i] = FromBf16(raw);
+        if (!std::isfinite(values[i]))
+          return fail("weight at row " + std::to_string(r) + ", column " +
+                      std::to_string(b * kBlock + i) + " is not finite");
+        amax = std::max(amax, std::fabs(values[i]));
+      }
+      int k = 0;
+      if (amax > 0.0F) {
+        int e = 0;
+        std::frexp(amax, &e);  // amax < 2^e, so 127 * 2^(e - 6) > amax
+        k = e - 7;
+        if (amax > std::ldexp(127.0F, k))
+          ++k;
+      }
+      // Weights below 2^-126 keep the smallest scale the widening takes.
+      k = std::max(k, -126);
+      if (k > 120)
+        return fail("block " + std::to_string(b) + " of row " +
+                    std::to_string(r) + " needs scale 2^" + std::to_string(k));
+      exponents[r * blocks + b] = static_cast<std::uint8_t>(k + 127);
+      for (std::size_t i = 0; i < kBlock; ++i) {
+        const float q = std::nearbyint(std::ldexp(values[i], -k));
+        codes[r * cols + b * kBlock + i] =
+            static_cast<std::uint8_t>(static_cast<int>(q) + 128);
+      }
+    }
+  }
+  return true;
+}
+
+float FromMxint8(std::uint8_t code, std::uint8_t exponent) {
+  return std::ldexp(static_cast<float>(static_cast<int>(code) - 128),
+                    static_cast<int>(exponent) - 127);
 }
 
 }  // namespace gufo::models::mistral5
