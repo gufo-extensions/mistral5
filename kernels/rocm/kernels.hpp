@@ -57,8 +57,10 @@ constexpr int AttentionChunks(int top_k) {
   return (top_k + kAttnChunkKeys - 1) / kAttnChunkKeys;
 }
 
-/// streams[t][s] = table[tokens[t]] for the three streams.
-hipError_t EmbedStreams(const Bf16Matrix& table, const std::int32_t* tokens,
+/// streams[t][s] = table[tokens[t]] for the three streams. The table is
+/// BF16 or Q8_0 (row-major, codes biased by 128, `pitch` bytes per row):
+/// a Q8_0 value is bf16((code - 128) d) (spec gguf.md 4.1).
+hipError_t EmbedStreams(const DenseMatrix& table, const std::int32_t* tokens,
                         std::uint16_t* streams, int rows, hipStream_t stream);
 
 /// streams[t][s] = rows[t] for the three streams, t < count: input rows
@@ -99,7 +101,8 @@ hipError_t AddRmsNormB(const std::uint16_t* a, const std::uint16_t* b,
                        int rows, int width, float eps, hipStream_t stream);
 
 /// out[t][0, hidden) = table[tokens[t]], rows `out_stride` elements apart.
-hipError_t EmbedRows(const Bf16Matrix& table, const std::int32_t* tokens,
+/// The table as in EmbedStreams.
+hipError_t EmbedRows(const DenseMatrix& table, const std::int32_t* tokens,
                      std::uint16_t* out, int out_stride, int rows,
                      hipStream_t stream);
 
@@ -113,12 +116,26 @@ hipError_t LayerNorm(const std::uint16_t* x, const float* weight,
                      const float* bias, std::uint16_t* out, int rows, int width,
                      float eps, hipStream_t stream);
 
+/// Most in-pass checkpoints of one prefill pass (Session::AppendThrough).
+inline constexpr int kMaxGdpCaptures = 6;
+
+/// A prefill pass's in-pass checkpoints for one GDP block: after the first
+/// rows[i] tokens (ascending, 1 to tokens - 1), the conv window into conv[i]
+/// ([kGdpConv - 1][kGdpChannels]) and the state into state[i]
+/// (kGdpStateFloats), as a pass of those tokens would leave them.
+struct GdpCaptures {
+  int count{0};
+  int rows[kMaxGdpCaptures]{};
+  std::uint16_t* conv[kMaxGdpCaptures]{};
+  float* state[kMaxGdpCaptures]{};
+};
+
 struct GdpArgs {
   const std::uint16_t* proj{nullptr};  ///< [tokens][kGdpProj]
   const float* conv_weight{nullptr};   ///< [kGdpChannels][kGdpConv]
   std::uint16_t* conv_state{nullptr};  ///< [kGdpConv - 1][kGdpChannels]
   std::uint16_t* conv_out{nullptr};    ///< [tokens][kGdpChannels]
-  const float* a_log{nullptr};
+  const float* a{nullptr};             ///< decay rate -exp(A_log) [heads]
   const float* dt_bias{nullptr};
   const float* o_norm{nullptr};
   float* state{nullptr};        ///< kGdpStateFloats
@@ -130,6 +147,13 @@ struct GdpArgs {
   std::uint16_t* conv_snapshots{nullptr};
   float* state_snapshots{nullptr};
   int tokens{0};
+  /// A pass of more than kMaxPassTokens tokens (no snapshots): the
+  /// recurrence over all tokens' prepared inputs with a wave per head and
+  /// eight state rows. Passes of up to that many (decoding, verification)
+  /// take a block per head.
+  bool prefill{false};
+  /// Prefill passes only: the in-pass checkpoints to take.
+  GdpCaptures captures{};
 };
 
 /// Causal depthwise conv + SiLU over the raw q|k|v projections of `tokens`
@@ -163,9 +187,14 @@ struct AttentionArgs {
   float* scores{nullptr};            ///< scratch [tokens][score_stride]
   int score_stride{0};               ///< >= position + tokens
   std::int32_t* selection{nullptr};  ///< scratch [tokens][top_k]
-  /// scratch [tokens][AttentionChunks(top_k)][kAttnPartialFloats]
+  /// scratch [tokens][AttentionChunks(top_k)][kAttnPartialFloats]; not
+  /// read for prefill rows.
   float* partials{nullptr};
   std::uint16_t* out{nullptr};  ///< [tokens][kAttnHeads * kAttnDim]
+  /// Rows of a pass of more than kMaxPassTokens tokens: one block per token
+  /// over its chunks with a running softmax. Passes of up to that many
+  /// (decoding, verification) take a block per chunk and a combining pass.
+  bool prefill{false};
 };
 
 /// Quantizes the tokens' K/V rows and indexer keys into the cache at their
@@ -174,9 +203,19 @@ hipError_t AttentionAppend(const AttentionArgs& args, hipStream_t stream);
 /// For tokens whose context exceeds top_k: indexer scores over every earlier
 /// position and the top_k positions (ties to the later position), ascending.
 hipError_t AttentionSelect(const AttentionArgs& args, hipStream_t stream);
+/// AttentionSelect's score step on index_query already written (for tests).
+hipError_t AttentionScores(const AttentionArgs& args, hipStream_t stream);
+/// AttentionSelect's top-k step on scores already written, for tests and
+/// timing: the radix select over memory (any row) or the two-read list
+/// (top_k <= 2048, rows below 2^24 positions; AttentionSelect's choice).
+/// Both select the same positions.
+enum class TopKKind { kRadix, kList };
+hipError_t AttentionTopK(const AttentionArgs& args, TopKKind kind,
+                         hipStream_t stream);
 /// Sparse MQA of the tokens over their selections (all positions up to their
 /// own while the context fits top_k): per chunk of kAttnChunkKeys keys on
-/// the matrix cores, then the chunks combined in order.
+/// the matrix cores, the chunks combined in order (with a running softmax
+/// for prefill rows).
 hipError_t AttentionRows(const AttentionArgs& args, hipStream_t stream);
 
 /// Sigmoid router with bias in score space: ids[t] = the top_k experts by

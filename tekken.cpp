@@ -294,6 +294,11 @@ void Require(bool condition, const std::string& message) {
     throw LoadError("tekken.json: " + message);
 }
 
+void RequireVocab(bool condition, const std::string& message) {
+  if (!condition)
+    throw LoadError("Tekken vocabulary: " + message);
+}
+
 }  // namespace
 
 struct Tekken::Ranks {
@@ -349,9 +354,7 @@ std::shared_ptr<const Tekken> Tekken::Load(std::string_view path,
                 vocab->size() + num_special >= vocab_size,
             "vocab is shorter than default_vocab_size");
 
-    std::shared_ptr<Tekken> tekken(new Tekken());
-    tekken->num_special_ = static_cast<std::int32_t>(num_special);
-    tekken->pieces_.resize(vocab_size);
+    std::vector<std::string> pieces(vocab_size);
     for (std::size_t i = 0; i < num_special; ++i) {
       const json::Value& entry = specials->items()[i];
       const json::Value* rank = entry.find("rank");
@@ -359,7 +362,7 @@ std::shared_ptr<const Tekken> Tekken::Load(std::string_view path,
       Require(rank != nullptr && rank->as_size(num_special) == i &&
                   name != nullptr && name->is_string(),
               "special token " + std::to_string(i) + " is malformed");
-      tekken->pieces_[i] = name->str();
+      pieces[i] = name->str();
     }
     // The constructor keeps the first vocab_size - num_special ranks.
     for (std::size_t r = 0; r + num_special < vocab_size; ++r) {
@@ -372,29 +375,48 @@ std::shared_ptr<const Tekken> Tekken::Load(std::string_view path,
       std::optional<std::string> decoded = DecodeBase64(bytes->str());
       Require(decoded.has_value() && !decoded->empty(),
               "vocab entry " + std::to_string(r) + " is not base64");
-      if (r < 256)
-        Require(decoded->size() == 1 &&
-                    static_cast<std::uint8_t>((*decoded)[0]) == r,
-                "the first 256 ranks are not the single bytes");
-      tekken->pieces_[num_special + r] = std::move(*decoded);
+      pieces[num_special + r] = std::move(*decoded);
+    }
+    return FromPieces(std::move(pieces), static_cast<std::int32_t>(num_special),
+                      error);
+  } catch (const std::exception& failure) {
+    if (error != nullptr)
+      *error = failure.what();
+    return nullptr;
+  }
+}
+
+std::shared_ptr<const Tekken> Tekken::FromPieces(
+    std::vector<std::string> pieces, std::int32_t num_special,
+    std::string* error) {
+  try {
+    const auto count = static_cast<std::int32_t>(pieces.size());
+    RequireVocab(num_special > 0 && count > num_special + 256,
+                 "too few tokens");
+    std::shared_ptr<Tekken> tekken(new Tekken());
+    tekken->num_special_ = num_special;
+    tekken->pieces_ = std::move(pieces);
+    for (std::int32_t r = 0; r < 256; ++r) {
+      const std::string& piece = tekken->pieces_[num_special + r];
+      RequireVocab(
+          piece.size() == 1 && static_cast<std::uint8_t>(piece[0]) == r,
+          "the first 256 ranks are not the single bytes");
     }
     Ranks& ranks = *tekken->ranks_;
-    ranks.by_bytes.reserve(vocab_size - num_special);
-    for (std::size_t id = num_special; id < vocab_size; ++id) {
+    ranks.by_bytes.reserve(static_cast<std::size_t>(count - num_special));
+    for (std::int32_t id = num_special; id < count; ++id) {
+      RequireVocab(!tekken->pieces_[id].empty(),
+                   "token " + std::to_string(id) + " is empty");
       const bool inserted =
-          ranks.by_bytes
-              .emplace(tekken->pieces_[id],
-                       static_cast<std::int32_t>(id - num_special))
-              .second;
-      Require(inserted, "duplicate token bytes at rank " +
-                            std::to_string(id - num_special));
+          ranks.by_bytes.emplace(tekken->pieces_[id], id - num_special).second;
+      RequireVocab(inserted, "duplicate token bytes at rank " +
+                                 std::to_string(id - num_special));
     }
-    for (std::size_t id = 0; id < num_special; ++id)
-      ranks.special_by_name.emplace(tekken->pieces_[id],
-                                    static_cast<TokenId>(id));
+    for (std::int32_t id = 0; id < num_special; ++id)
+      ranks.special_by_name.emplace(tekken->pieces_[id], id);
     const auto bos = tekken->SpecialId("<s>");
     const auto eos = tekken->SpecialId("</s>");
-    Require(bos.has_value() && eos.has_value(), "lacks <s> or </s>");
+    RequireVocab(bos.has_value() && eos.has_value(), "lacks <s> or </s>");
     tekken->bos_ = *bos;
     tekken->eos_ = *eos;
     return tekken;

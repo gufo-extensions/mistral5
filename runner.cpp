@@ -8,6 +8,7 @@
 #include <functional>
 #include <gufo/ext/component_cache_resources.hpp>
 #include <gufo/ext/host_budget.hpp>
+#include <gufo/ext/prompt_lookup.hpp>
 #include <initializer_list>
 #include <map>
 #include <optional>
@@ -22,6 +23,7 @@
 #include "chat_template.hpp"
 #include "continuation_adapter.hpp"
 #include "engine.hpp"
+#include "gguf_model.hpp"
 #include "kernels/rocm/device_model.hpp"
 #include "tekken.hpp"
 #include "tool_calls.hpp"
@@ -50,13 +52,18 @@ constexpr std::uint32_t kDefaultMtpDrafts = 3;
 /// A round drafts on while the product of its drafts' MTP probabilities
 /// stays at least this (Session::Draft); measured with mistral5_mtp_bench.
 constexpr float kMtpMinConfidence = 0.7F;
+/// Copy proposals per step (prompt lookup, Runner::ProposeCopy): as many as
+/// the MTP drafts, up to a whole verify pass while copies keep every token.
+constexpr std::size_t kCopyNarrow = 3;
+constexpr std::size_t kCopyWide = kMaxPassTokens - 1;
 constexpr std::uint32_t kDefaultContext = 131072;
 
-// Beside decoders, a prompt keeps its 2,048-token pass and splits it into
-// groups of blocks: one pass takes about 1.4 s, a decode step 45 ms. Gufo
-// asks for a group per 250 ms, at most one per 512 tokens (four per full
-// pass); a short remainder deep in a long context may take more.
-constexpr std::size_t kMaxPrefillLayerGroups = 8;
+// Beside decoders, a prompt keeps its pass of up to 2,048 tokens and splits
+// it into groups of blocks: a full pass takes about 1 s, a decode step
+// 25 ms. Gufo asks for a group per 250 ms, at most one per 512 tokens (4 per
+// full pass, about 250 ms each); a short remainder deep in a long context
+// may take more.
+constexpr std::size_t kMaxPrefillLayerGroups = 32;
 
 /// Names the GPU encoder whose embeddings image identities stand for; a
 /// change of its arithmetic must change it (spec vision.md 10).
@@ -99,15 +106,32 @@ public:
   std::vector<float> logits;
   /// The host copy matches the session's frontier.
   bool logits_ready{false};
+  /// The host copy holds a screened head's logits (only the candidates
+  /// that can be the largest are finite).
+  bool logits_screened{false};
+  /// The step's sampling lets the next pass screen the head
+  /// (Runner::Screens), as SelectNext found it.
+  bool screen_next{false};
   /// The current prompt's images, and the embeddings of those that prefill
   /// has reached but not yet passed, by image index.
   std::shared_ptr<const VisionPrompt> vision;
   std::map<std::size_t, std::shared_ptr<const DeviceRows>> embeddings;
+  /// The session's tokens for copy proposals; they no longer match it
+  /// (history.size() != Position()) after a restore until the next prefill.
+  std::vector<std::int32_t> history;
+  /// Copy proposals from `history` (Runner::ProposeCopy).
+  speculative::PromptLookup<std::int32_t> lookup;
+  /// The last copy kept all its tokens: the next may be kCopyWide long.
+  bool copy_run{false};
 
   void Invalidate() noexcept override {
     (void)adapter_->Invalidate(*slot_);
     logits_ready = false;
+    screen_next = false;
     embeddings.clear();
+    history.clear();
+    lookup.Clear();
+    copy_run = false;
   }
 
 private:
@@ -170,6 +194,7 @@ public:
         tokenizer_(std::move(tokenizer)),
         context_(context),
         drafts_(model_->MtpDrafts()),
+        screen_(model_->HeadScreened()),
         state_abi_(std::string(kStateAbi) +
                    std::string(drafts_ > 0 ? kMtpStateAbi : "")),
         vocabulary_(model_->config().vocab_size),
@@ -179,7 +204,7 @@ public:
         grammar_stop_(Special(*tokenizer_, kGrammarStopToken)) {
     if (static_cast<std::size_t>(tokenizer_->vocab_size()) != vocabulary_)
       throw std::invalid_argument(
-          "tekken.json and params.json disagree on the vocabulary");
+          "the tokenizer and the config disagree on the vocabulary");
     std::string identity;
     if (!artifact_fingerprint.empty()) {
       identity =
@@ -250,7 +275,10 @@ public:
                 // Drafts with --speculative mtp (DecodeStep).
                 .multi_token_decode = drafts_ > 0,
                 .prefix_reuse = true,
+                // Checkpoints inside a prefill pass (Session::AppendThrough).
+                .in_pass_checkpoint = true,
                 .partial_prefill_retention = true,
+                .max_in_pass_checkpoints = kMaxPassCheckpoints,
             },
         .sampling_defaults = SamplingDefaults(),
         .scheduling =
@@ -401,15 +429,59 @@ public:
   void PreparePrefixReuse(
       TextRunnerState& state,
       std::span<const TextRunnerToken> prefix) const override {
-    if (Get(state).session->Position() != prefix.size())
+    auto& s = Get(state);
+    if (s.session->Position() != prefix.size())
       throw std::logic_error(
           "Mistral 5 reused prefix does not match its state");
+    // A whole prompt from the cache prefills nothing.
+    SyncHistory(s, prefix);
   }
 
   TextPrefillStep Prefill(TextRunnerState& state,
                           std::span<const TextRunnerToken> prompt,
                           std::size_t offset,
                           std::size_t max_input_tokens) const override {
+    return RunPrefill(state, prompt, offset, max_input_tokens, {}, nullptr);
+  }
+
+  /// A checkpoint the step's single prefill pass can take in place
+  /// (Session::AppendThrough): inside a step of more than kMaxPassTokens
+  /// tokens. Its private state lives in the model's preallocated
+  /// checkpoint buffers.
+  std::optional<std::size_t> PrefillCheckpointBytes(
+      const TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t max_input_tokens,
+      std::size_t boundary) const override {
+    const auto& s = Get(state);
+    if (offset != s.session->Position() || offset >= prompt.size())
+      return std::nullopt;
+    const std::size_t consumed = std::min<std::size_t>(
+        {max_input_tokens, prompt.size() - offset, kPrefillChunk});
+    if (consumed <= kMaxPassTokens || boundary <= offset ||
+        boundary >= offset + consumed)
+      return std::nullopt;
+    return model_->CheckpointBytes();
+  }
+
+  TextPrefillStep PrefillThrough(TextRunnerState& state,
+                                 std::span<const TextRunnerToken> prompt,
+                                 std::size_t offset,
+                                 std::size_t max_input_tokens,
+                                 std::span<const std::size_t> boundaries,
+                                 const InPassConsumer& consume) const override {
+    if (boundaries.empty() || !consume)
+      throw std::logic_error("invalid Mistral 5 in-pass checkpoint request");
+    return RunPrefill(state, prompt, offset, max_input_tokens, boundaries,
+                      &consume);
+  }
+
+  /// Prefill's step; with `consume`, taking the checkpoints at `boundaries`
+  /// inside its pass.
+  TextPrefillStep RunPrefill(TextRunnerState& state,
+                             std::span<const TextRunnerToken> prompt,
+                             std::size_t offset, std::size_t max_input_tokens,
+                             std::span<const std::size_t> boundaries,
+                             const InPassConsumer* consume) const {
     auto& s = Get(state);
     if (offset != s.session->Position())
       throw std::logic_error("Mistral 5 prefill offset does not match state");
@@ -456,9 +528,22 @@ public:
       }
     }
     std::string error;
-    const bool appended = s.session->Append(
-        tokens, decode_ready ? std::span<float>(s.logits) : std::span<float>(),
-        rows, &error);
+    s.logits_screened = false;
+    s.screen_next = false;
+    bool appended = false;
+    if (consume == nullptr) {
+      // In the prefill arithmetic however short the step: a prompt's state
+      // must not depend on where the host cuts it into steps.
+      appended = s.session->Prefill(
+          tokens,
+          decode_ready ? std::span<float>(s.logits) : std::span<float>(), rows,
+          &error);
+    } else {
+      // The adapter captures each checkpoint while the session exposes it.
+      appended = s.session->AppendThrough(tokens, rows, boundaries, *consume,
+                                          &error) &&
+                 (!decode_ready || s.session->ReadLogits(s.logits, &error));
+    }
     // Images this step finished are not read again unless a restore returns
     // before them, which encodes them anew.
     if (s.vision)
@@ -469,6 +554,8 @@ public:
     if (!appended)
       throw std::runtime_error("Mistral 5 prefill failed: " + error);
     s.logits_ready = decode_ready;
+    SyncHistory(s, prompt.first(offset));
+    s.history.insert(s.history.end(), tokens.begin(), tokens.end());
     return {.consumed_tokens = consumed, .decode_ready = decode_ready};
   }
 
@@ -482,7 +569,25 @@ public:
     }
     if (s.session->Position() == 0)
       throw std::logic_error("Mistral 5 selection before its frontier");
-    ReadFrontier(s);
+    const bool screens = Screens(sampler.config());
+    s.screen_next = screens;
+    // A screened pass's argmax on the device, where the sampler takes it
+    // as it is (greedy, and allowed by a grammar or forced token).
+    if (!s.logits_ready && !sampler.config().logprobs) {
+      if (const auto top = s.session->FrontierArgmax();
+          top &&
+          sampler.CanSelectArgmax(static_cast<sampling::TokenId>(*top))) {
+        const auto token = static_cast<TextRunnerToken>(*top);
+        const bool stop =
+            s.stop_at_eos() && (static_cast<TokenId>(token) == eos_ ||
+                                static_cast<TokenId>(token) == grammar_stop_);
+        return {.stop = stop,
+                .token = token,
+                .piece = stop ? std::string{} : Piece(token),
+                .logprobs = std::nullopt};
+      }
+    }
+    ReadFrontier(s, screens);
     const auto token = sampler.Sample(s.logits);
     // A grammar stops with grammar_stop_ (tool_calls.hpp).
     const bool stop =
@@ -501,10 +606,19 @@ public:
       throw std::invalid_argument("Mistral 5 token ID exceeds the vocabulary");
     const std::int32_t one[] = {static_cast<std::int32_t>(token)};
     std::string error;
+    const bool tracked = s.history.size() == s.session->Position();
     s.logits_ready = false;
-    if (!s.session->Append(one, s.logits, &error))
+    s.logits_screened = false;
+    // Greedy steps screen the head and leave the logits on the device
+    // (SelectNext takes the argmax); others copy them.
+    const bool appended = s.screen_next
+                              ? s.session->AppendGreedy(one, &error)
+                              : s.session->Append(one, s.logits, &error);
+    if (!appended)
       throw std::runtime_error("Mistral 5 decode failed: " + error);
-    s.logits_ready = true;
+    s.logits_ready = !s.screen_next;
+    if (tracked)
+      s.history.push_back(one[0]);
   }
 
   /// With the MTP module: the token sampled from the frontier (the anchor),
@@ -529,8 +643,10 @@ public:
       return step;
     }
     const std::size_t position = s.session->Position();
+    // Proposals after the anchor: copies up to kCopyWide, MTP drafts up to
+    // drafts_.
     const std::size_t room = std::min<std::size_t>(
-        {max_tokens - 1, drafts_, context_ - position - 1});
+        {max_tokens - 1, kCopyWide, context_ - position - 1});
     const auto first = static_cast<std::int32_t>(anchor.token);
     std::string error;
     if (room == 0) {
@@ -541,29 +657,56 @@ public:
     }
     std::vector<std::int32_t> tokens(1 + room);
     tokens[0] = first;
-    std::size_t drafted = 0;
-    if (!s.session->Draft(first, std::span(tokens).subspan(1),
-                          kMtpMinConfidence, &drafted, &error))
+    // Copies of earlier context where it repeats, else the MTP's drafts.
+    std::size_t copy_start = 0;
+    const std::size_t copied =
+        ProposeCopy(s, first, work.config().temperature > 0.0F,
+                    std::span(tokens).subspan(1), &copy_start);
+    std::size_t drafted = copied;
+    if (copied == 0 &&
+        !s.session->Draft(
+            first,
+            std::span(tokens).subspan(1, std::min<std::size_t>(room, drafts_)),
+            kMtpMinConfidence, &drafted, &error))
       throw std::runtime_error("Mistral 5 MTP draft failed: " + error);
     tokens.resize(1 + drafted);
     work.Accept(anchor.token);
     step.selections.push_back(std::move(anchor));
     s.logits_ready = false;
-    if (!s.session->Verify(tokens, &error))
+    const bool screen = Screens(work.config());
+    if (!s.session->Verify(tokens, &error, screen))
       throw std::runtime_error("Mistral 5 verify failed: " + error);
     std::size_t kept = 1;
+    // s.logits holds the last row judged (the frontier's after a miss).
+    bool row_read = false;
     try {
       for (std::size_t i = 1; i < tokens.size(); ++i) {
-        // s.logits: the logits after token i - 1.
-        if (!s.session->ReadVerifyLogits(i - 1, s.logits, &error))
-          throw std::runtime_error("Mistral 5 verify read failed: " + error);
-        const auto token = work.Sample(s.logits);
+        // Row i - 1: the logits after token i - 1. A screened row's argmax
+        // stands for the sampler's draw where it takes it as it is; the
+        // next step then draws the same token again, so a miss defers none.
+        const auto top = s.session->VerifyArgmax(i - 1);
+        const bool argmax =
+            top && work.CanSelectArgmax(static_cast<sampling::TokenId>(*top));
+        TextRunnerToken token = 0;
+        if (argmax) {
+          token = static_cast<TextRunnerToken>(*top);
+          row_read = false;
+        } else {
+          if (!s.session->ReadVerifyLogits(i - 1, s.logits, &error))
+            throw std::runtime_error("Mistral 5 verify read failed: " + error);
+          row_read = true;
+          s.logits_screened = screen;
+          token = work.Sample(s.logits);
+        }
         if (static_cast<std::int32_t>(token) != tokens[i]) {
-          work.DeferSample(token);
+          if (!argmax)
+            work.DeferSample(token);
           break;
         }
-        auto logprobs = sampling::CollectLogprobs(s.logits, token,
-                                                  sampler.config().logprobs);
+        auto logprobs = argmax
+                            ? std::nullopt
+                            : sampling::CollectLogprobs(
+                                  s.logits, token, sampler.config().logprobs);
         if (s.stop_at_eos() && (static_cast<TokenId>(token) == eos_ ||
                                 static_cast<TokenId>(token) == grammar_stop_)) {
           step.stop = true;
@@ -584,8 +727,18 @@ public:
     }
     if (!s.session->Keep(kept, &error))
       throw std::runtime_error("Mistral 5 keep failed: " + error);
-    // s.logits holds the frontier's unless every draft was kept.
-    s.logits_ready = kept < tokens.size();
+    if (s.history.size() + kept == s.session->Position())
+      s.history.insert(s.history.end(), tokens.begin(),
+                       tokens.begin() + static_cast<std::ptrdiff_t>(kept));
+    if (copied > 0) {
+      s.lookup.Observe(copy_start, copied, kept - 1);
+      s.copy_run = kept == tokens.size() && !step.stop;
+      step.lookup_tokens = copied;
+      step.lookup_accepted_tokens = kept - 1;
+    }
+    // s.logits holds the frontier's if it was read and not every draft was
+    // kept.
+    s.logits_ready = row_read && kept < tokens.size();
     sampler.CopyDrawStateFrom(work);
     step.draft_rounds = 1;
     step.draft_tokens = drafted;
@@ -598,6 +751,76 @@ public:
   }
 
 private:
+  /// Makes `prefix` (the session's tokens) the history copies come from,
+  /// keeping the lookup's index where it extends the old one, and starts a
+  /// request: no copy to resume.
+  static void SyncHistory(State& s, std::span<const TextRunnerToken> prefix) {
+    const auto same = [](std::int32_t a, TextRunnerToken b) {
+      return a == static_cast<std::int32_t>(b);
+    };
+    const std::size_t keep = std::min(s.history.size(), prefix.size());
+    if (!std::equal(s.history.begin(),
+                    s.history.begin() + static_cast<std::ptrdiff_t>(keep),
+                    prefix.begin(), same)) {
+      s.history.clear();
+      s.lookup.Clear();
+    } else if (s.history.size() > prefix.size()) {
+      // A shorter prefix: the lookup re-indexes it (PromptLookup::Extend).
+      s.history.resize(prefix.size());
+    }
+    for (std::size_t i = s.history.size(); i < prefix.size(); ++i)
+      s.history.push_back(static_cast<std::int32_t>(prefix[i]));
+    s.lookup.BeginRequest();
+    s.copy_run = false;
+  }
+
+  /// Copy proposals after `anchor` (prompt lookup with
+  /// speculative::PromptLookup's rules: the context's last 12 tokens, 24
+  /// for sampled requests, which copy from their prompt only, or 5 where
+  /// the last copy that kept most of its tokens left off, repeat an earlier
+  /// stretch; a request's first step copies nothing): the tokens that
+  /// followed that stretch, up to kCopyNarrow, or kCopyWide after a copy
+  /// that kept all of them, and never a stop token. Writes them to `out`
+  /// and their source's index to `start`; returns their number. The
+  /// sampler draws every verify row anyway, so copies change only the speed.
+  std::size_t ProposeCopy(State& s, std::int32_t anchor, bool sampled,
+                          std::span<std::int32_t> out,
+                          std::size_t* start) const {
+    using Lookup = speculative::PromptLookup<std::int32_t>;
+    const std::size_t position = s.session->Position();
+    if (out.empty() || s.history.size() != position || !s.lookup.Step(position))
+      return 0;
+    s.lookup.Extend(s.history, sampled);
+    const std::int32_t tail[] = {anchor};
+    const auto m =
+        s.lookup.Find(s.history, tail,
+                      sampled ? Lookup::kSampledMinMatch : Lookup::kMinMatch);
+    if (m.length == 0)
+      return 0;
+    // A source that ends where the context does repeats it: past the
+    // history the copy continues with the anchor and its own proposals.
+    // Sampled copies stay within the indexed prompt.
+    const std::size_t history = s.history.size();
+    const std::size_t indexed = s.lookup.IndexedTokens();
+    const std::size_t limit =
+        std::min(out.size(), s.copy_run ? kCopyWide : kCopyNarrow);
+    const std::size_t have =
+        indexed < history ? std::min(limit, indexed - m.start) : limit;
+    std::size_t n = 0;
+    for (; n < have; ++n) {
+      const std::size_t i = m.start + n;
+      const std::int32_t t = i < history    ? s.history[i]
+                             : i == history ? anchor
+                                            : out[i - history - 1];
+      if (t == static_cast<std::int32_t>(eos_) ||
+          t == static_cast<std::int32_t>(grammar_stop_))
+        break;
+      out[n] = t;
+    }
+    *start = m.start;
+    return n;
+  }
+
   /// Special tokens publish their names, except [TOOL_CALLS], whose name
   /// Gufo's call parsers could not find (kToolCallsMarker).
   std::string Piece(TextRunnerToken token) const {
@@ -761,13 +984,25 @@ private:
   }
 
   /// After a restore or a failure the host copy of the frontier is stale.
-  void ReadFrontier(State& s) const {
-    if (s.logits_ready)
+  /// `screened`: screened logits serve (Screens).
+  void ReadFrontier(State& s, bool screened) const {
+    if (s.logits_ready && (screened || !s.logits_screened))
       return;
     std::string error;
-    if (!s.session->ReadLogits(s.logits, &error))
+    if (!s.session->ReadLogits(s.logits, &error, screened))
       throw std::runtime_error("Mistral 5 frontier read failed: " + error);
+    s.logits_screened = s.session->FrontierArgmax().has_value();
     s.logits_ready = true;
+  }
+
+  /// Whether a step with `config` may screen the head: greedy without
+  /// penalties, grammar or log probabilities, which a screened row (its
+  /// argmax and the candidates' logits exact, -inf elsewhere) serves like
+  /// the whole row. A forced or deferred token ignores the logits.
+  bool Screens(const sampling::SamplingConfig& config) const {
+    return screen_ && config.temperature == 0.0F &&
+           !config.penalties_enabled() && !config.constraint &&
+           !config.logprobs;
   }
 
   std::shared_ptr<Model> model_;
@@ -780,6 +1015,8 @@ private:
   std::uint32_t context_;
   /// MTP drafts per step; 0 without --speculative mtp.
   std::uint32_t drafts_;
+  /// The model's head has a screen (Model::HeadScreened).
+  bool screen_;
   std::string state_abi_;
   std::size_t vocabulary_;
   TokenId bos_;
@@ -825,10 +1062,13 @@ std::shared_ptr<ext::TextModelRunner> CreateMistral5TextRunner(
                                            "--mtp-drafts") != nullptr) {
     return fail("--mtp-drafts needs --speculative mtp");
   }
+  // A GGUF trunk (spec gguf.md 1): its MTP and vision files lie beside it,
+  // and --mmproj may name another vision file.
+  const bool gguf = IsGgufPath(options.model_path);
   // The vision encoder is part of the checkpoint: --mmproj may name only
   // the model itself (or a file of it), as clients that ask for vision by
   // that option do.
-  if (!options.vision_model_path.empty()) {
+  if (!gguf && !options.vision_model_path.empty()) {
     std::error_code ignored;
     const auto model =
         std::filesystem::weakly_canonical(options.model_path, ignored);
@@ -840,31 +1080,54 @@ std::shared_ptr<ext::TextModelRunner> CreateMistral5TextRunner(
           "--mmproj may only name the model");
   }
   std::string config_error;
-  const auto config = LoadConfig(options.model_path, &config_error);
-  if (!config)
-    return fail(config_error);
+  std::optional<Config> config;
+  std::shared_ptr<const Tekken> tokenizer;
+  GgufFiles gguf_files;
+  bool has_vision = false;
+  if (gguf) {
+    gguf_files = FindGgufSidecars(options.model_path);
+    if (!options.vision_model_path.empty())
+      gguf_files.mmproj = options.vision_model_path;
+    has_vision = !gguf_files.mmproj.empty();
+    const auto trunk = core::GgufReader::OpenFile(
+        options.model_path, &config_error, {.allow_unsized_tensors = true});
+    if (!trunk)
+      return fail(config_error);
+    config = ConfigFromGguf(*trunk, nullptr, nullptr, &config_error);
+    if (!config)
+      return fail(config_error);
+    tokenizer = TekkenFromGguf(*trunk, error);
+  } else {
+    config = LoadConfig(options.model_path, &config_error);
+    if (!config)
+      return fail(config_error);
+    has_vision = config->vision.has_value();
+    tokenizer = Tekken::Load(
+        (std::filesystem::path(options.model_path) / "tekken.json").string(),
+        error);
+  }
+  if (!tokenizer)
+    return nullptr;
   std::uint32_t context =
       options.max_context != 0 ? options.max_context : kDefaultContext;
   context = std::min(context, config->max_positions);
   if (context < 2)
     return fail("Mistral 5 needs a context of at least two tokens");
-  const auto tokenizer = Tekken::Load(
-      (std::filesystem::path(options.model_path) / "tekken.json").string(),
-      error);
-  if (!tokenizer)
-    return nullptr;
   // The vision encoder loads unless --no-vision (3.2 GiB of weights and
   // 0.6 GiB of scratch).
   const bool* no_vision =
       ext::FindOption<bool>(options.provider_options, "--no-vision");
-  if (!options.vision_model_path.empty() && !config->vision)
+  if (!options.vision_model_path.empty() && !has_vision)
     return fail("this checkpoint has no vision encoder");
   if (no_vision != nullptr && *no_vision && !options.vision_model_path.empty())
     return fail("--no-vision and --mmproj contradict each other");
+  if (gguf && mtp && gguf_files.mtp.empty())
+    return fail("--speculative mtp needs the MTP file (mtp-*.gguf) beside " +
+                std::filesystem::path(options.model_path).filename().string());
   ModelOptions model_options;
   model_options.max_context = context;
-  model_options.vision =
-      config->vision.has_value() && !(no_vision != nullptr && *no_vision);
+  model_options.vision = has_vision && !(no_vision != nullptr && *no_vision);
+  model_options.mmproj = gguf_files.mmproj.string();
   model_options.mtp_drafts = drafts;
   const bool* bf16_weights =
       ext::FindOption<bool>(options.provider_options, "--bf16-weights");
@@ -874,7 +1137,7 @@ std::shared_ptr<ext::TextModelRunner> CreateMistral5TextRunner(
     return nullptr;
   std::unique_ptr<VisionEncoder> encoder;
   if (model->vision() != nullptr) {
-    const VisionConfig& vision = *config->vision;
+    const VisionConfig& vision = *model->config().vision;
     const int side = static_cast<int>(vision.image_size / vision.patch_size);
     encoder = VisionEncoder::Create(*model->vision(), side * side, error);
     if (!encoder)
@@ -884,7 +1147,17 @@ std::shared_ptr<ext::TextModelRunner> CreateMistral5TextRunner(
   // leaves it to the runner.
   std::string fingerprint = options.disk_cache.model_artifact_fingerprint;
   if (!options.disk_cache.directory.empty() && fingerprint.empty()) {
-    fingerprint = CheckpointFingerprint(options.model_path, error);
+    if (gguf) {
+      // The files this model reads.
+      GgufFiles used = gguf_files;
+      if (!model_options.vision)
+        used.mmproj.clear();
+      if (drafts == 0)
+        used.mtp.clear();
+      fingerprint = GgufFingerprint(used, error);
+    } else {
+      fingerprint = CheckpointFingerprint(options.model_path, error);
+    }
     if (fingerprint.empty())
       return nullptr;
   }

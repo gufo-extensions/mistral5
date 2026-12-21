@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "name": "mistral5",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "api_version": ">= 0.3.76",
   "depends": [],
   "platforms": ["linux"],
@@ -14,6 +14,7 @@
     "mistral5_config_test": { "requires": ["testing"], "role": "test" },
     "mistral5_probe_test": { "requires": ["testing"], "role": "test" },
     "mistral5_tekken_test": { "requires": ["testing"], "role": "test" },
+    "mistral5_gguf_test": { "requires": ["testing"], "role": "test" },
     "mistral5_chat_template_test": { "requires": ["testing"], "role": "test" },
     "mistral5_checkpoint_test": { "requires": ["testing"], "role": "test" },
     "mistral5_tool_calls_test": { "requires": ["testing"], "role": "test" },
@@ -29,8 +30,8 @@
     {
       "id": "mistral5-nano",
       "capability": "text_generation",
-      "keys": ["safetensors:nemochonk"],
-      "model_ids": ["mistral-5-nano"],
+      "keys": ["safetensors:nemochonk", "gguf:nemochonk"],
+      "model_ids": ["mistral-5-nano", "mistral-5-nano-q4kxl"],
       "speculative": ["mtp"],
       "target": "gufo_mistral5_text",
       "entry": "mistral5_provider_register"
@@ -87,7 +88,40 @@
           ]
         }
       ]
+    },
+    {
+      "id": "mistral-5-nano-q4kxl",
+      "provider": "mistral5-nano",
+      "license": "Mistral 5 Ecosystem Open-Weight License",
+      "description": "Mistral 5 Nano Preview (NemoChonk Nano 95B-A7B), Unsloth's UD-Q4_K_XL GGUF with its Q8_0 MTP file and BF16 vision file",
+      "components": [
+        {
+          "role": "weights",
+          "option": "--model",
+          "install": "required",
+          "entry": "UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+          "source": {
+            "hf": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+            "revision": "230bd63684ec5070de38c6feecec8ce2767de429"
+          },
+          "include": [
+            "UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+            "UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf",
+            "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"
+          ]
+        },
+        {
+          "role": "mmproj",
+          "option": "--mmproj",
+          "install": "default",
+          "source": {
+            "hf": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+            "revision": "230bd63684ec5070de38c6feecec8ce2767de429"
+          },
+          "include": ["mmproj-BF16.gguf"]
+        }
+      ]
     }
   ],
-  "licenses": ["LICENSE", "THIRD_PARTY_NOTICES.md", "licenses/lfm3-gufo-extension.txt"]
+  "licenses": ["LICENSE", "THIRD_PARTY_NOTICES.md", "licenses/lfm3-gufo-extension.txt", "licenses/gufo.txt"]
 }

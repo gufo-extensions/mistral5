@@ -30,36 +30,74 @@ enum class WeightFormat {
   kMxfp8,   ///< e4m3 codes, an E8M0 scale per 32 columns
   kMxint8,  ///< int8 codes, an E8M0 scale per 32 columns
   kMxfp4,   ///< e2m1 codes, an E8M0 scale per 32 columns (routed experts)
+  kQ8_0,    ///< int8 codes, an F16 scale per 32 columns (GGUF Q8_0)
+  /// e2m1 codes and E8M0 scales as kMxfp4, stored by pair planes (the
+  /// routed experts' down matrices, Mxfp4Experts).
+  kMxfp4Planes,
 };
 
-/// A matrix the checkpoint stores in BF16, on the device as stored (kBf16:
-/// `data` BF16 `[rows][cols]`) or as its MXINT8 copy (kMxint8: `data` int8
-/// codes biased by 128 `[rows][cols]`, `exponents` E8M0 `[rows][cols / 32]`;
-/// element (r, c) is (code - 128) * 2^(exponent - 127), a BF16 value; see
-/// QuantizeMxint8Rows). Rows `pitch` bytes apart.
+/// A product matrix in one of the dense formats, rows `pitch` bytes apart:
+///  - kBf16: `data` BF16 `[rows][cols]`;
+///  - kMxint8: `data` int8 codes biased by 128 `[rows][cols]`, `scales` E8M0
+///    `[rows][cols / 32]`; element (r, c) is (code - 128) * 2^(scale - 127),
+///    a BF16 value (the MXINT8 copy of a BF16 matrix, QuantizeMxint8Rows);
+///  - kMxfp8: `data` e4m3 codes `[rows][cols]`, `scales` E8M0
+///    `[rows][cols / 32]`; element (r, c) is code * 2^(scale - 127);
+///  - kQ8_0: `data` int8 codes biased by 128 `[rows][cols]`, `scales` F16
+///    `[rows][cols / 32]` (two bytes each); element (r, c) is
+///    (code - 128) * scale, which the products apply per 32 columns.
+///
+/// A matrix whose input has many exact zeros (the ReLU^2 hidden of the
+/// shared expert and of the dense FFN) also has a column copy for the
+/// decode products (1-byte formats): `col_codes` `[cols][rows]` and
+/// `col_scales` `[cols / 32][rows]` (one byte, or two for kQ8_0), the
+/// codes and scales as above.
 struct DenseMatrix {
   WeightFormat format{WeightFormat::kBf16};
   const void* data{nullptr};
-  const std::uint8_t* exponents{nullptr};
+  const std::uint8_t* scales{nullptr};
   int rows{0};
   int cols{0};
   int pitch{0};
+  const std::uint8_t* col_codes{nullptr};
+  const std::uint8_t* col_scales{nullptr};
 };
 
-/// MXFP8 matrix: e4m3 codes `[rows][cols]`, rows `pitch` bytes apart (0:
-/// cols), and E8M0 exponents `[rows][cols / 32]`; element (r, c) is
-/// code * 2^(exponent - 127).
-struct Mxfp8Matrix {
-  const std::uint8_t* codes{nullptr};
-  const std::uint8_t* exponents{nullptr};
+/// The sign copy of a product matrix, for ranking its rows (the MTP draft
+/// head, kernels/rocm/draft_head.hpp): `bits` `[cols / 128][rows][4]`
+/// words, bit i of word k of (q, r) set when weight (r, 128 q + 32 k + i)
+/// is >= 0; `scale[r]` the mean absolute weight of row r.
+struct SignMatrix {
+  const std::uint32_t* bits{nullptr};
+  const float* scale{nullptr};
   int rows{0};
   int cols{0};
-  int pitch{0};
 };
 
-/// MXFP4 experts: codes `[experts][rows][cols / 2]` (even element in the low
-/// nibble), rows `pitch` bytes apart (0: cols / 2) and experts rows * pitch,
-/// and E8M0 scales `[experts][rows][cols / 32]`, as stored per expert.
+/// The Q4 screen of the output head (kernels/rocm/head_screen.hpp): codes
+/// `[rows][cols / 2]`, byte j of block b holding columns 32 b + 2 j (low
+/// nibble) and 32 b + 2 j + 1 as q + 8 for q in [-8, 7]; F16 scales
+/// `[rows][cols / 32]`; `bound[r]` >= |w_r - w4_r| plus the rounding margin
+/// of both dot products. rows 0: no screen.
+struct ScreenMatrix {
+  std::uint8_t* codes{nullptr};
+  std::uint16_t* scales{nullptr};
+  float* bound{nullptr};
+  int rows{0};
+  int cols{0};
+};
+
+/// MXFP4 experts, element 2k of a block of 32 in the low nibble of its byte
+/// k and element 2k + 1 in the high nibble:
+///  - kMxfp4: codes `[experts][rows][cols / 2]`, rows `pitch` bytes apart
+///    (0: cols / 2) and experts rows * pitch, and E8M0 scales
+///    `[experts][rows][cols / 32]`, as stored per expert;
+///  - kMxfp4Planes (the down matrices): codes `[experts][cols / 32][16]
+///    [rows]`, byte k of block b of every row of an expert in one plane of
+///    `rows` contiguous bytes, and scales `[experts][cols / 128][rows][4]`,
+///    the scales of a row's blocks 4q .. 4q + 3 in one word; `pitch` 0. The
+///    decode products read only the planes whose two inputs are not both
+///    zero (the ReLU^2 hidden is mostly zeros).
 struct Mxfp4Experts {
   const std::uint8_t* codes{nullptr};
   const std::uint8_t* scales{nullptr};
@@ -67,6 +105,10 @@ struct Mxfp4Experts {
   int rows{0};
   int cols{0};
   int pitch{0};
+  WeightFormat format{WeightFormat::kMxfp4};
+  /// The prefill products may fold the scales into F16 weights (FoldExact,
+  /// set at load).
+  bool fold{false};
 };
 
 /// The constant factors of one wide-residual connection (spec model.md 3):
@@ -84,16 +126,16 @@ struct ConnectionFactors {
 struct DeviceGdp {
   DenseMatrix in;
   const float* conv{nullptr};     ///< [q|k|v channels][4], FP32
-  const float* a_log{nullptr};    ///< [heads]
+  const float* a{nullptr};        ///< decay rate -exp(A_log) [heads]
   const float* dt_bias{nullptr};  ///< [heads]
   const float* o_norm{nullptr};   ///< [heads * v_dim]
   DenseMatrix out;                ///< wo
 };
 
 struct DeviceAttention {
-  Mxfp8Matrix qkv;       ///< wq | wk | wv, [4096 + 256 + 256][hidden]
-  Mxfp8Matrix wo;        ///< [hidden][4096]
-  Mxfp8Matrix index_q;   ///< indexer wq_b [heads * dim][hidden]
+  DenseMatrix qkv;       ///< wq | wk | wv, [4096 + 256 + 256][hidden]
+  DenseMatrix wo;        ///< [hidden][4096]
+  DenseMatrix index_q;   ///< indexer wq_b [heads * dim][hidden]
   DenseMatrix index_kw;  ///< indexer wk | weights_proj [dim + heads][hidden]
   const float* q_norm_w{nullptr};  ///< indexer q_input_norm [hidden]
   const float* q_norm_b{nullptr};
@@ -107,8 +149,8 @@ struct DeviceMoe {
   DenseMatrix down;            ///< routed_expert_down_proj [latent][hidden]
   const float* latent_norm{nullptr};  ///< [latent]
   DenseMatrix up;         ///< routed_expert_up_proj [hidden][latent]
-  Mxfp8Matrix shared_w1;  ///< [expert_hidden][hidden]
-  Mxfp8Matrix shared_w2;  ///< [hidden][expert_hidden]
+  DenseMatrix shared_w1;  ///< [expert_hidden][hidden]
+  DenseMatrix shared_w2;  ///< [hidden][expert_hidden]
   Mxfp4Experts w1;        ///< [experts][expert_hidden][latent]
   Mxfp4Experts w2;        ///< [experts][latent][expert_hidden]
 };
@@ -125,14 +167,14 @@ struct DeviceBlock {
   const float* shortcut_norm{nullptr};
   ConnectionFactors shortcut;
   DeviceMoe moe;         ///< When block.ffn is kMoe.
-  Mxfp8Matrix dense_w1;  ///< When block.ffn is kDense.
-  Mxfp8Matrix dense_w2;
+  DenseMatrix dense_w1;  ///< When block.ffn is kDense.
+  DenseMatrix dense_w2;
 };
 
 /// The multi-token prediction module (spec model.md 9): one attention + MoE
 /// block on a plain residual, all norms variant B.
 struct DeviceMtp {
-  Mxfp8Matrix linear;  ///< mtp_linear [hidden][2 * hidden]
+  DenseMatrix linear;  ///< mtp_linear [hidden][2 * hidden]
   const float* norm_e{nullptr};
   const float* norm_h{nullptr};
   const float* norm{nullptr};  ///< mtp_norm, before the shared head
@@ -145,6 +187,9 @@ struct DeviceMtp {
   /// that is MXINT8, otherwise a copy with half the BF16 head's bytes per
   /// draft step (the verify pass judges every draft with the BF16 head).
   DenseMatrix draft_head;
+  /// The sign copy of draft_head (rows 0 when it has none: then every draft
+  /// step reads the whole head).
+  SignMatrix draft_signs;
 };
 
 /// Every trunk tensor on the device, in the formats the kernels read: BF16
@@ -164,10 +209,15 @@ public:
       const Config& config, bool mtp, bool bf16_weights,
       std::string* error = nullptr);
 
-  [[nodiscard]] const Bf16Matrix& embeddings() const noexcept {
+  /// BF16 or Q8_0 (not packed for products).
+  [[nodiscard]] const DenseMatrix& embeddings() const noexcept {
     return embeddings_;
   }
   [[nodiscard]] const DenseMatrix& output() const noexcept { return output_; }
+  /// The output head's Q4 screen (rows 0 when the head has none).
+  [[nodiscard]] const ScreenMatrix& head_screen() const noexcept {
+    return head_screen_;
+  }
   [[nodiscard]] const float* final_norm() const noexcept { return final_norm_; }
   [[nodiscard]] const ConnectionFactors& readout() const noexcept {
     return readout_;
@@ -185,8 +235,9 @@ private:
   DeviceModel() = default;
   friend struct Uploader;
 
-  Bf16Matrix embeddings_;
+  DenseMatrix embeddings_;
   DenseMatrix output_;
+  ScreenMatrix head_screen_;
   const float* final_norm_{nullptr};
   ConnectionFactors readout_;
   std::vector<DeviceBlock> blocks_;

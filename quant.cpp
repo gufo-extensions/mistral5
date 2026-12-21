@@ -52,6 +52,63 @@ float FromE2m1(std::uint8_t nibble) {
   return (nibble & 0x8) != 0 ? -value : value;
 }
 
+std::uint16_t ToF16(float value) {
+  std::uint32_t bits = 0;
+  std::memcpy(&bits, &value, 4);
+  const std::uint16_t sign = static_cast<std::uint16_t>((bits >> 16) & 0x8000U);
+  if (std::isnan(value))
+    return static_cast<std::uint16_t>(sign | 0x7E00U);
+  const double magnitude = std::fabs(static_cast<double>(value));
+  if (magnitude >= 65520.0)  // rounds past the largest finite F16 (65504)
+    return static_cast<std::uint16_t>(sign | 0x7C00U);
+  if (magnitude < std::ldexp(1.0, -14)) {
+    // Subnormal: multiples of 2^-24 (64 rounds to 0x0400, the smallest
+    // normal, which the encoding carries over).
+    const auto steps = static_cast<std::uint16_t>(
+        std::nearbyint(magnitude * std::ldexp(1.0, 24)));
+    return static_cast<std::uint16_t>(sign | steps);
+  }
+  int exponent = 0;
+  const double fraction = std::frexp(magnitude, &exponent);  // [0.5, 1)
+  exponent -= 1;                                             // [1, 2)
+  auto mantissa =
+      static_cast<int>(std::nearbyint((2.0 * fraction - 1.0) * 1024.0));
+  if (mantissa == 1024) {
+    mantissa = 0;
+    ++exponent;
+  }
+  return static_cast<std::uint16_t>(
+      sign | static_cast<std::uint16_t>(((exponent + 15) << 10) | mantissa));
+}
+
+float FromF16(std::uint16_t bits) {
+  const float sign = (bits & 0x8000U) != 0 ? -1.0F : 1.0F;
+  const int exponent = (bits >> 10) & 0x1F;
+  const int mantissa = bits & 0x3FF;
+  if (exponent == 0x1F)
+    return mantissa != 0 ? std::nanf("") : sign * INFINITY;
+  if (exponent == 0)
+    return sign * std::ldexp(static_cast<float>(mantissa), -24);
+  return sign * std::ldexp(static_cast<float>(1024 + mantissa), exponent - 25);
+}
+
+void QuantizeQ8_0Row(const float* values, std::size_t cols, std::uint8_t* codes,
+                     std::uint16_t* scales) {
+  constexpr std::size_t kBlock = 32;
+  for (std::size_t b = 0; b < cols / kBlock; ++b) {
+    const float* x = values + b * kBlock;
+    float amax = 0.0F;
+    for (std::size_t i = 0; i < kBlock; ++i)
+      amax = std::max(amax, std::fabs(x[i]));
+    const float d = amax / 127.0F;
+    const float id = d != 0.0F ? 1.0F / d : 0.0F;
+    scales[b] = ToF16(d);
+    for (std::size_t i = 0; i < kBlock; ++i)
+      codes[b * kBlock + i] = static_cast<std::uint8_t>(
+          static_cast<int>(std::roundf(x[i] * id)) + 128);
+  }
+}
+
 float FromE8m0(std::uint8_t code) {
   if (code == 0xFF)
     return std::nanf("");

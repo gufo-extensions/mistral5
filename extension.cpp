@@ -10,11 +10,12 @@ void mistral5_register(gufo::ext::Registry& registry) {
   registry.AddTextProvider({
       .id = "mistral5-nano",
       .probe = &gufo::models::mistral5::ProbeMistral5,
-      .probe_gguf = nullptr,
+      .probe_gguf = &gufo::models::mistral5::ProbeMistral5Gguf,
       .create = nullptr,
       .bench_driver = nullptr,
       .prompt_driver = nullptr,
       .chat_driver = nullptr,
+      .accepts_unsized_tensors = true,
   });
 #else
   (void)registry;

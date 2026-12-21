@@ -22,7 +22,7 @@
     "fingerprintId": "e31adfccd65bd32aca166911899d120f58d330436a235db0302a6fd8aa99dcbb",
     "schemaVersion": "1.0.0"
   },
-  "measuredOn": "2026-12-18",
+  "measuredOn": "2026-12-21",
   "mode": "ar",
   "model": {
     "id": "Mistral 5 Nano 95B-A7B",
@@ -34,11 +34,17 @@
   ],
   "referenceName": "llama.cpp",
   "rows": {
-    "default": {
-      "command": "gufo serve --port 34653 --sessions 1 llm --model 9cd610c3f4de49ebdaed5ca745acee74757713d6 --context 131072 --served-model-name bench --think off --max-pending-per-client 8",
-      "ready_s": 36.021,
-      "ready_s_sd": null,
-      "samples": 1
+    "checkpoint": {
+      "command": "gufo serve --port 50569 --sessions 1 llm --model mistral-5-nano --context 131072 --served-model-name bench --think off --max-pending-per-client 8",
+      "ready_s": 27.007,
+      "ready_s_sd": 0.137,
+      "samples": 3
+    },
+    "q4kxl": {
+      "command": "gufo serve --port 55951 --sessions 1 llm --model NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf --context 131072 --served-model-name bench --think off --max-pending-per-client 8",
+      "ready_s": 18.423,
+      "ready_s_sd": 1.939,
+      "samples": 3
     }
   },
   "schemaVersion": 1,
@@ -47,12 +53,12 @@
       "gufo",
       "serve",
       "--port",
-      "34653",
+      "55951",
       "--sessions",
       "1",
       "llm",
       "--model",
-      "9cd610c3f4de49ebdaed5ca745acee74757713d6",
+      "NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
       "--context",
       "131072",
       "--served-model-name",

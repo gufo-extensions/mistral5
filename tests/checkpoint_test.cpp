@@ -195,8 +195,48 @@ int TestQuant() {
   Check(!m5::QuantizeMxint8Rows(blocks.data(), 1, 32, int8_codes.data(),
                                 int8_exponents.data(), &error),
         "an infinite weight");
+
+  // F16 against the compiler's conversion, over every F16 value and the
+  // midpoints between neighbours (ties to even), and GGML's Q8_0 rounding.
+  std::size_t f16_values = 0;
+  for (std::uint32_t h = 0; h < 0x7C00U; ++h) {
+    for (const float sign : {1.0F, -1.0F}) {
+      const float v = sign * m5::FromF16(static_cast<std::uint16_t>(h));
+      const float next = sign * m5::FromF16(static_cast<std::uint16_t>(h + 1));
+      for (const float x : {v, (v + next) * 0.5F, std::nextafter(v, next)}) {
+        const _Float16 want = static_cast<_Float16>(x);
+        Check(m5::ToF16(x) == __builtin_bit_cast(std::uint16_t, want),
+              "F16 of " + std::to_string(x));
+        ++f16_values;
+      }
+    }
+  }
+  Check(m5::ToF16(65520.0F) == 0x7C00U && m5::ToF16(65519.0F) == 0x7BFFU,
+        "F16 overflow");
+  std::vector<float> row(64);
+  for (std::size_t i = 0; i < row.size(); ++i)
+    row[i] = (static_cast<float>(i) - 20.5F) * 0.01F;
+  std::vector<std::uint8_t> q8_codes(64);
+  std::vector<std::uint16_t> q8_scales(2);
+  m5::QuantizeQ8_0Row(row.data(), 64, q8_codes.data(), q8_scales.data());
+  for (std::size_t b = 0; b < 2; ++b) {
+    float amax = 0.0F;
+    for (std::size_t i = 0; i < 32; ++i)
+      amax = std::max(amax, std::fabs(row[b * 32 + i]));
+    const float d = m5::FromF16(q8_scales[b]);
+    Check(q8_scales[b] == m5::ToF16(amax / 127.0F), "Q8_0 scale");
+    for (std::size_t i = 0; i < 32; ++i) {
+      const float w = row[b * 32 + i];
+      const int q = static_cast<int>(q8_codes[b * 32 + i]) - 128;
+      Check(q == static_cast<int>(std::roundf(w * (1.0F / (amax / 127.0F)))),
+            "Q8_0 code");
+      Check(std::fabs(static_cast<float>(q) * d - w) <= 0.51F * d + 1e-6F,
+            "Q8_0 error");
+    }
+  }
   std::cout << "mistral5 quant: " << values.size() << " E4M3 values, "
-            << int8_blocks << " MXINT8 blocks ok\n";
+            << int8_blocks << " MXINT8 blocks, " << f16_values
+            << " F16 values ok\n";
   return 0;
 }
 

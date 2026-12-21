@@ -12,25 +12,31 @@ namespace gufo::models::mistral5 {
 
 /// A trunk linear stored as BF16 weights `[out, in]` with F32 power-of-two
 /// scales `[out, in / 32]` (`qscale_weight`): the model's weight is the
-/// e4m3 rounding of weight / scale, times scale (QuantizeMxfp8Rows).
+/// e4m3 rounding of weight / scale, times scale (QuantizeMxfp8Rows). From a
+/// GGUF, `weight` is the requantized matrix (Q8_0 or BF16) and `scale` null.
 struct Mxfp8Linear {
   const TensorRef* weight{nullptr};
   const TensorRef* scale{nullptr};
 };
 
 /// MXFP4 codes `[out, in / 2]` (two E2M1 per byte, even element in the low
-/// nibble) with E8M0 scales `[out, in / 32]`.
+/// nibble) with E8M0 scales `[out, in / 32]`. From a GGUF, `codes` is one
+/// expert's GGML MXFP4 blocks `[out, in]` and `scales` null.
 struct Mxfp4Linear {
   const TensorRef* codes{nullptr};
   const TensorRef* scales{nullptr};
 };
 
 /// Wide-residual logits `[num_residuals]`: the read always, write and
-/// retention for a sublayer that writes its own output.
+/// retention for a sublayer that writes its own output. With `factors` (a
+/// GGUF), the tensors hold the factors themselves: read and write
+/// `[residuals]`, retention the diagonal matrix `[residuals, residuals]`
+/// (spec gguf.md 3.2).
 struct Connection {
   const TensorRef* read{nullptr};
   const TensorRef* write{nullptr};
   const TensorRef* retention{nullptr};
+  bool factors{false};
 };
 
 struct GdpWeights {
@@ -43,6 +49,8 @@ struct GdpWeights {
   const TensorRef* w_beta{nullptr};  ///< [heads * householder, hidden]
   const TensorRef* w_decay{nullptr};  ///< [heads, hidden]
   const TensorRef* a_log{nullptr};    ///< [heads]
+  /// GGUF: the decay rate -exp(A_log) itself [heads], in place of a_log.
+  const TensorRef* a{nullptr};
   const TensorRef* dt_bias{nullptr};  ///< [heads]
   const TensorRef* wo_gate{nullptr};  ///< [heads * v_dim, hidden]
   const TensorRef* o_norm{nullptr};   ///< [heads * v_dim]
@@ -122,6 +130,9 @@ struct CheckpointWeights {
   const TensorRef* final_norm{nullptr};  ///< [hidden]
   const TensorRef* output{nullptr};      ///< [vocab, hidden]
   const TensorRef* readout{nullptr};     ///< wide_residual_readout [residuals]
+  /// The readout and the MoE readers hold their factors as values (GGUF),
+  /// not logits (the connections say so in Connection::factors).
+  bool factors{false};
   std::vector<BlockWeights> blocks;
   std::optional<MtpWeights> mtp;
 };

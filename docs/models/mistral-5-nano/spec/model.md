@@ -630,23 +630,38 @@ CPU reference (`Mtp` there), and its fixture drives `mistral5.forward`.
   (`h_i`, `t_{i+1}`), vLLM's EAGLE layout: a session at position p has p - 1
   rows. Every trunk pass (prefill, decode, verify) writes the rows of its
   tokens from the trunk's final-normed readouts. Only the keys and values
-  are computed there, from the whole QKV product, so that a row does not
-  depend on the pass. K/V and indexer keys use the trunk's FP8 format
+  are computed there, from the whole QKV product, so that a verify pass
+  writes the rows one-token passes would (prefill passes round as the
+  trunk's prefill products do). K/V and indexer keys use the trunk's FP8 format
   ([attention.md](attention.md), section 9). The cache keeps these rows,
   and the frontier's readout `h`, with the trunk's state.
 - **Drafting.** From the frontier's readout and the sampled token (the
   anchor) the module runs one row per step. A step's attention sees the
   rows before it, including this round's draft rows; the verify pass
-  overwrites those with the trunk's readouts. Each draft is the argmax of
-  the shared head as the trunk holds it: the MXINT8 copy by default, the
-  verify pass judging with the same head. With BF16 weights the drafts read
-  an MXINT8 copy of the BF16 head (0.8 instead of 1.6 GB per step), and the
-  verify pass judges every draft with the BF16 head.
+  overwrites those with the trunk's readouts. Each draft comes from the
+  shared head as the trunk holds it (MXINT8 by default, Q8_0 in the GGUF;
+  with BF16 weights an MXINT8 copy of the BF16 head) without reading all of
+  it: a sign copy (one bit per weight, an eighth of the MXINT8 head's bytes)
+  scores row r as `scale_r · Σ_c sign(w_rc) · x_c`, with `scale_r` the row's
+  mean absolute weight; each of the 128 chunks of 2,048 rows contributes its
+  12 best rows by that score, and the head computes the logits of these
+  1,536 rows exactly. The draft is their largest logit, its probability the
+  softmax over them. A head without a sign copy drafts from all rows.
   A round stops after the draft that brings the product of the drafts'
-  softmax probabilities below 0.7.
+  probabilities below 0.7. The verify pass judges every draft with the
+  whole head, so the shortlist changes what is proposed, never the output.
+- **Copies.** Where the context repeats, the runner proposes the tokens
+  that followed the earlier occurrence instead of the module's drafts
+  (Gufo's prompt lookup: the last 12 tokens, 24 for sampled requests, which
+  copy from their prompt only, match an earlier stretch): up to 3, or up to
+  7 after a copy that kept all of its tokens. The verify pass treats them as
+  drafts.
 - **Verification.** The anchor and the drafts run as one trunk pass, with
-  logits for every position; a token's numbers do not depend on the width
-  of its pass. The GDP blocks keep their convolution and recurrent states
+  logits for every position; a token's numbers in a pass of up to 8 tokens
+  are those of a one-token pass, bit for bit. Greedy requests (no
+  penalties, grammar or log probabilities) take each row's argmax from the
+  screened head, which equals the whole head's (QUALITY.md, "Screened
+  head"). The GDP blocks keep their convolution and recurrent states
   after every token of the pass. Keeping k tokens restores the states after
   the k-th, its readout and its logits; attention rows beyond the frontier
   are overwritten by later passes.

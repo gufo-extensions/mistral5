@@ -53,6 +53,17 @@ inline constexpr float kE4m3Max = 448.0F;
 /// The weight an MXINT8 code (biased by 128) and its exponent stand for.
 [[nodiscard]] float FromMxint8(std::uint8_t code, std::uint8_t exponent);
 
+/// The F16 bits of `value`, rounded to nearest even (overflow to infinity).
+[[nodiscard]] std::uint16_t ToF16(float value);
+[[nodiscard]] float FromF16(std::uint16_t bits);
+
+/// GGML's Q8_0 (`quantize_row_q8_0_ref`) for `cols` FP32 values (a multiple
+/// of 32): per block of 32, d = max |w| / 127, q = round(w / d) (halves away
+/// from zero, as roundf), stored as codes biased by 128 (q + 128) and the
+/// F16 bits of d (spec gguf.md 3.4).
+void QuantizeQ8_0Row(const float* values, std::size_t cols, std::uint8_t* codes,
+                     std::uint16_t* scales);
+
 }  // namespace gufo::models::mistral5
 
 #endif  // GUFO_MODELS_MISTRAL5_QUANT_HPP_

@@ -7,11 +7,17 @@
     "label": "Mistral 5 Nano"
   },
   "files": {
-    "gguf": "the checkpoint directory of mistralai/NemoChonk-Nano-95B-A7B-Preview (params.json, tekken.json, consolidated-*.safetensors)"
+    "gguf": "checkpoint: the checkpoint directory of mistralai/NemoChonk-Nano-95B-A7B-Preview (params.json, tekken.json, consolidated-*.safetensors); q4kxl: the first shard of unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF UD-Q4_K_XL (the MTP and mmproj files in the directory above it)"
   },
   "variants": {
-    "default": {
-      "label": "MXFP4/MXFP8/MXINT8",
+    "checkpoint": {
+      "label": "Checkpoint",
+      "requires": [
+        "gguf"
+      ]
+    },
+    "q4kxl": {
+      "label": "UD-Q4_K_XL",
       "requires": [
         "gguf"
       ]
@@ -29,8 +35,7 @@
       "--max-pending-per-client",
       "8"
     ],
-    "readiness": "/ready",
-    "checkpoint_preparation": true
+    "readiness": "/ready"
   },
   "reference": {
     "name": "llama.cpp",
@@ -52,7 +57,7 @@
   "tables": {
     "single-ar": {
       "title": "Single user, autoregressive",
-      "per_variant": false,
+      "per_variant": true,
       "prompt_tokens": 2048,
       "output_tokens": 128,
       "depths": [
@@ -74,7 +79,7 @@
     },
     "multi-ar": {
       "title": "Multiple users, autoregressive",
-      "per_variant": false,
+      "per_variant": true,
       "modes": [
         "ar"
       ],
@@ -107,7 +112,7 @@
     },
     "memory": {
       "title": "Memory occupation",
-      "per_variant": false,
+      "per_variant": true,
       "context": 131072,
       "workloads": [
         {

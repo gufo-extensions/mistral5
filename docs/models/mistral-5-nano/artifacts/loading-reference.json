@@ -22,49 +22,51 @@
     "fingerprintId": "e31adfccd65bd32aca166911899d120f58d330436a235db0302a6fd8aa99dcbb",
     "schemaVersion": "1.0.0"
   },
-  "measuredOn": "2026-12-18",
+  "measuredOn": "2026-12-20",
   "mode": null,
   "model": {
     "id": "Mistral 5 Nano 95B-A7B",
     "variant": null
   },
   "notes": [
-    "peak device-global hipMemGetInfo used bytes (total - free), sampled every 250 ms during the request; idle_gib is the same counter before the server started",
-    "server mode: ar"
+    "llama.cpp: llama-server version: 1.2.0-dev (build 13524, commit f863e4313)",
+    "file cache reset before each launch with the supplied --drop-caches command",
+    "readiness = HTTP 200 on /health"
   ],
   "referenceName": "llama.cpp",
   "rows": {
-    "16K prefix, pp4096 + tg128": {
-      "command": "gufo serve --port 38935 --sessions 1 llm --model 9cd610c3f4de49ebdaed5ca745acee74757713d6 --context 131072 --served-model-name bench --think off --max-pending-per-client 8",
-      "gib": 59.56,
-      "idle_gib": 0.0
-    },
-    "pp2048 + tg128": {
-      "command": "gufo serve --port 38935 --sessions 1 llm --model 9cd610c3f4de49ebdaed5ca745acee74757713d6 --context 131072 --served-model-name bench --think off --max-pending-per-client 8",
-      "gib": 58.93,
-      "idle_gib": 0.0
+    "q4kxl": {
+      "command": "llama-server -m NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf -c 131072 -np 1 --port 37971 --host 127.0.0.1 --alias bench -ngl 999 -fa on --cache-reuse 0 --jinja --cache-ram 0",
+      "ready_s": 37.444,
+      "ready_s_sd": null,
+      "samples": 1
     }
   },
   "schemaVersion": 1,
   "server": {
     "command": [
-      "gufo",
-      "serve",
-      "--port",
-      "38935",
-      "--sessions",
-      "1",
-      "llm",
-      "--model",
-      "9cd610c3f4de49ebdaed5ca745acee74757713d6",
-      "--context",
+      "llama-server",
+      "-m",
+      "NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+      "-c",
       "131072",
-      "--served-model-name",
+      "-np",
+      "1",
+      "--port",
+      "37971",
+      "--host",
+      "127.0.0.1",
+      "--alias",
       "bench",
-      "--think",
-      "off",
-      "--max-pending-per-client",
-      "8"
+      "-ngl",
+      "999",
+      "-fa",
+      "on",
+      "--cache-reuse",
+      "0",
+      "--jinja",
+      "--cache-ram",
+      "0"
     ]
   },
   "source": {
@@ -72,6 +74,6 @@
     "dirty": true,
     "revision": "b4ffa663343bc76d565d554a91a4985e8fe005e7"
   },
-  "table": "memory",
-  "target": "gufo"
+  "table": "loading",
+  "target": "reference"
 }

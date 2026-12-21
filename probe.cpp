@@ -9,6 +9,7 @@
 #include <system_error>
 
 #include "config.hpp"
+#include "gguf_model.hpp"
 
 namespace gufo::models::mistral5 {
 
@@ -47,7 +48,24 @@ bool CheckLayout(const std::filesystem::path& root, std::string* error) {
 
 bool ProbeMistral5(std::string_view model_root) {
   try {
-    return CheckLayout(std::filesystem::path(model_root), nullptr);
+    const std::filesystem::path path(model_root);
+    if (IsGgufPath(path)) {
+      if (!IsFile(path))
+        return false;
+      std::string error;
+      const auto reader = core::GgufReader::OpenFile(
+          path.string(), &error, {.allow_unsized_tensors = true});
+      return reader && ProbeMistral5Gguf(*reader);
+    }
+    return CheckLayout(path, nullptr);
+  } catch (...) {
+    return false;
+  }
+}
+
+bool ProbeMistral5Gguf(const core::GgufReader& reader) {
+  try {
+    return IsNemochonkTrunk(reader);
   } catch (...) {
     return false;
   }

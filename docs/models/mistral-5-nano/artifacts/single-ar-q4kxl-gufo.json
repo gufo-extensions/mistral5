@@ -22,24 +22,24 @@
     "fingerprintId": "e31adfccd65bd32aca166911899d120f58d330436a235db0302a6fd8aa99dcbb",
     "schemaVersion": "1.0.0"
   },
-  "measuredOn": "2026-12-18",
+  "measuredOn": "2026-12-21",
   "mode": null,
   "model": {
     "id": "Mistral 5 Nano 95B-A7B",
-    "variant": null
+    "variant": "q4kxl"
   },
   "notes": [
     "pp2048/tg128; depth is a cached conversation prefix of synthetic text (8-token reply); measured turn task is recorded per row; tolerance max(32, 0.500%) on cache_n and prompt_n; actual counts per sample in rows",
-    "synthetic text: 1.172 tokens/word, template overhead 15 tokens"
+    "synthetic text: 1.167 tokens/word, template overhead 15 tokens"
   ],
   "referenceName": "llama.cpp",
   "rows": {
     "0": {
-      "command": "gufo serve --port 37437 --sessions 1 llm --model 9cd610c3f4de49ebdaed5ca745acee74757713d6 --context 133760 --served-model-name bench --think off --max-pending-per-client 8",
+      "command": "gufo serve --port 33475 --sessions 1 llm --model NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf --context 133760 --served-model-name bench --think off --max-pending-per-client 8",
       "counts": [
         {
           "cache_n": 0,
-          "completion_sha256": "380f2abb43ffabd16b81787b3d47e118d9a6c6cd7346504ecfeb9c89dd7df1c0",
+          "completion_sha256": "bc456581cf4afb2fd4a91b434307a86d5b02b1ddc30b898aaf98ff43ac79d395",
           "draft_n": 0,
           "draft_n_accepted": 0,
           "predicted_n": 128,
@@ -47,7 +47,7 @@
         },
         {
           "cache_n": 0,
-          "completion_sha256": "e4c5fdaa0e18c74466fcb2aea6a46c06349230a2b3b7b359bf65f7eebdce1e2c",
+          "completion_sha256": "9c720d8d8dabfe39d97864323f2d574cbd31e6a3c5565682d3ea905c82e986c2",
           "draft_n": 0,
           "draft_n_accepted": 0,
           "predicted_n": 128,
@@ -55,61 +55,61 @@
         },
         {
           "cache_n": 0,
-          "completion_sha256": "5be56fc2634a1034af79e61a2538cf59022e281428c350883b65de81076eb879",
+          "completion_sha256": "249d385916a140209bfef6f037856821cd9c0c5512ffb27fba4eed858c1b269d",
           "draft_n": 0,
           "draft_n_accepted": 0,
           "predicted_n": 128,
           "prompt_n": 2048
         }
       ],
-      "pp": 1642.23,
-      "pp_sd": 72.34,
+      "pp": 2208.18,
+      "pp_sd": 17.69,
       "samples": 3,
-      "tg": 30.89,
-      "tg_sd": 0.07,
+      "tg": 41.91,
+      "tg_sd": 0.1,
       "workload": "prose"
     },
     "131072": {
-      "command": "gufo serve --port 34709 --sessions 1 llm --model 9cd610c3f4de49ebdaed5ca745acee74757713d6 --context 133760 --served-model-name bench --think off --max-pending-per-client 8",
+      "command": "gufo serve --port 33475 --sessions 1 llm --model NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf --context 133760 --served-model-name bench --think off --max-pending-per-client 8",
       "counts": [
         {
-          "cache_n": 130727,
-          "completion_sha256": "2141c669c4a88e6a567f2d3251342ce08f7f975bc824f39d40cea91ee040b5cb",
+          "cache_n": 131347,
+          "completion_sha256": "ca00de85f7f71959ac2ecc21b9c6084299050eaaa88fa2c4453167a5c5fd0e1e",
           "draft_n": 0,
           "draft_n_accepted": 0,
           "predicted_n": 128,
-          "prompt_n": 2023
+          "prompt_n": 2031
         },
         {
-          "cache_n": 130727,
-          "completion_sha256": "8475daf34030bf9be6e458ee4365dc5a22ddfb5ae711a9faace09a67dc7c3c05",
+          "cache_n": 131347,
+          "completion_sha256": "1a98dd322d2c6c75526923b55498c350401854b84a1d9286b8f7702e3ab63812",
           "draft_n": 0,
           "draft_n_accepted": 0,
           "predicted_n": 128,
-          "prompt_n": 2032
+          "prompt_n": 2041
         },
         {
-          "cache_n": 130727,
-          "completion_sha256": "8b68e421bc63c17cf23f493c848e23755e64b17bda162adb5ac7f49e8a2ecfc4",
+          "cache_n": 131347,
+          "completion_sha256": "c7edf239cc150874765c0e2c97658fe90c28e76bcfbe7b282a5a667101fc5552",
           "draft_n": 0,
           "draft_n_accepted": 0,
           "predicted_n": 128,
-          "prompt_n": 2027
+          "prompt_n": 2036
         }
       ],
-      "pp": 994.12,
-      "pp_sd": 1.9,
+      "pp": 1701.13,
+      "pp_sd": 27.37,
       "samples": 3,
-      "tg": 27.36,
-      "tg_sd": 0.01,
+      "tg": 38.83,
+      "tg_sd": 0.09,
       "workload": "prose"
     },
     "32768": {
-      "command": "gufo serve --port 37437 --sessions 1 llm --model 9cd610c3f4de49ebdaed5ca745acee74757713d6 --context 133760 --served-model-name bench --think off --max-pending-per-client 8",
+      "command": "gufo serve --port 33475 --sessions 1 llm --model NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf --context 133760 --served-model-name bench --think off --max-pending-per-client 8",
       "counts": [
         {
           "cache_n": 32827,
-          "completion_sha256": "17801f8fe2a1b85ba577f94d13d212573799ca0e4a1f5222667447d7b69ecb50",
+          "completion_sha256": "edd00d467aa17ceeb340b92f1ed0a418cc8f50ba43d1c86da0db8299e7365f91",
           "draft_n": 0,
           "draft_n_accepted": 0,
           "predicted_n": 128,
@@ -117,7 +117,7 @@
         },
         {
           "cache_n": 32827,
-          "completion_sha256": "1de4fe17710e5bbdecc734434250513364d1f58e2482afdbde0133909a5c7a86",
+          "completion_sha256": "f438f74c2db84afcea9a43277515e540671f8368fa0004f405915ebefe1c8224",
           "draft_n": 0,
           "draft_n_accepted": 0,
           "predicted_n": 128,
@@ -125,61 +125,61 @@
         },
         {
           "cache_n": 32827,
-          "completion_sha256": "e7d2905beb2c0e8b8e0ca786a10e0f0e6bf9e5aa44a028b40e95874c493e1fbc",
+          "completion_sha256": "6e4f9cbf5b817dd3085039ce4fdbabb687010f1788416ce953b458229a2d020d",
           "draft_n": 0,
           "draft_n_accepted": 0,
           "predicted_n": 128,
           "prompt_n": 2030
         }
       ],
-      "pp": 1361.03,
-      "pp_sd": 25.98,
+      "pp": 1995.3,
+      "pp_sd": 72.96,
       "samples": 3,
-      "tg": 30.25,
-      "tg_sd": 0.06,
+      "tg": 41.05,
+      "tg_sd": 0.05,
       "workload": "prose"
     },
     "65536": {
-      "command": "gufo serve --port 39619 --sessions 1 llm --model 9cd610c3f4de49ebdaed5ca745acee74757713d6 --context 133760 --served-model-name bench --think off --max-pending-per-client 8",
+      "command": "gufo serve --port 33475 --sessions 1 llm --model NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf --context 133760 --served-model-name bench --think off --max-pending-per-client 8",
       "counts": [
         {
-          "cache_n": 65341,
-          "completion_sha256": "69494ad2319c9aeb5ef4fa1bb94b7beec0fa18747a3ec31fc58aa500d657868a",
+          "cache_n": 65650,
+          "completion_sha256": "9d8ba572e20e6a9697394309529969ca99557907454eaf140112043262d98818",
           "draft_n": 0,
           "draft_n_accepted": 0,
           "predicted_n": 128,
-          "prompt_n": 2027
+          "prompt_n": 2038
         },
         {
-          "cache_n": 65341,
-          "completion_sha256": "bf0eb4fe467c87eed070996e565b88de1a88b83fc7318b7a72c361a117fc8ae9",
+          "cache_n": 65650,
+          "completion_sha256": "157d36b6f88628fd0d40f06176fee270d82b8f393d33e3eeb5e27db8945d6828",
           "draft_n": 0,
           "draft_n_accepted": 0,
           "predicted_n": 128,
-          "prompt_n": 2030
+          "prompt_n": 2040
         },
         {
-          "cache_n": 65341,
-          "completion_sha256": "72f48107abc69153fb55d5081e26d087634bdb05265c3e44619660752f26bb48",
+          "cache_n": 65650,
+          "completion_sha256": "98ce37db1547a3e002c236411573de08ac0a1e57a32951f479ae8eba87888183",
           "draft_n": 0,
           "draft_n_accepted": 0,
           "predicted_n": 128,
-          "prompt_n": 2039
+          "prompt_n": 2049
         }
       ],
-      "pp": 1203.32,
-      "pp_sd": 6.67,
+      "pp": 1920.16,
+      "pp_sd": 38.67,
       "samples": 3,
-      "tg": 29.09,
-      "tg_sd": 0.03,
+      "tg": 40.35,
+      "tg_sd": 0.08,
       "workload": "prose"
     },
     "8192": {
-      "command": "gufo serve --port 37437 --sessions 1 llm --model 9cd610c3f4de49ebdaed5ca745acee74757713d6 --context 133760 --served-model-name bench --think off --max-pending-per-client 8",
+      "command": "gufo serve --port 33475 --sessions 1 llm --model NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf --context 133760 --served-model-name bench --think off --max-pending-per-client 8",
       "counts": [
         {
           "cache_n": 8197,
-          "completion_sha256": "fd8bb1fbf691ffee500a0ecf7cdac0bc48af48db03e44544ff5c9bdca57caa7c",
+          "completion_sha256": "4420885de741eaabfa4fb497315678f2c2c2e95e8a440c64ccee944f25a601b7",
           "draft_n": 0,
           "draft_n_accepted": 0,
           "predicted_n": 128,
@@ -187,7 +187,7 @@
         },
         {
           "cache_n": 8197,
-          "completion_sha256": "28dbb6f4510d27c55f62634cac86051deeedde6e02b456386be166445141253e",
+          "completion_sha256": "40662d5b943c80b8db6bab5a2ca698ec460af87a9870aa634c18aa72fb3794ac",
           "draft_n": 0,
           "draft_n_accepted": 0,
           "predicted_n": 128,
@@ -195,18 +195,18 @@
         },
         {
           "cache_n": 8197,
-          "completion_sha256": "6355634d747ae1570a3eabb1b881ae5109dfba11be7eacd09076f650ac72eae0",
+          "completion_sha256": "8ecca5794b7bfd67b518e33cd8162a5cfa035f887a2d7b015fedaaa1936e4926",
           "draft_n": 0,
           "draft_n_accepted": 0,
           "predicted_n": 128,
           "prompt_n": 2046
         }
       ],
-      "pp": 1495.63,
-      "pp_sd": 4.59,
+      "pp": 2099.99,
+      "pp_sd": 11.98,
       "samples": 3,
-      "tg": 30.71,
-      "tg_sd": 0.02,
+      "tg": 41.75,
+      "tg_sd": 0.08,
       "workload": "prose"
     }
   },
@@ -216,12 +216,12 @@
       "gufo",
       "serve",
       "--port",
-      "34709",
+      "33475",
       "--sessions",
       "1",
       "llm",
       "--model",
-      "9cd610c3f4de49ebdaed5ca745acee74757713d6",
+      "NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
       "--context",
       "133760",
       "--served-model-name",
@@ -237,6 +237,6 @@
     "dirty": true,
     "revision": "b4ffa663343bc76d565d554a91a4985e8fe005e7"
   },
-  "table": "single-ar",
+  "table": "single-ar-q4kxl",
   "target": "gufo"
 }

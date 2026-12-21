@@ -10,6 +10,7 @@ gufo_extension_target(
     quant.cpp
     weights.cpp
     checkpoint.cpp
+    gguf_model.cpp
     tool_calls.cpp
     vision_image.cpp
     vision_prompt.cpp
@@ -52,7 +53,10 @@ gufo_extension_target(
 if(TARGET gufo_mistral5_hip)
   gufo_extension_hip_sources(gufo_mistral5_hip
     SOURCES
+      kernels/rocm/draft_head.hip
+      kernels/rocm/head_screen.hip
       kernels/rocm/gemm.hip
+      kernels/rocm/gguf_repack.hip
       kernels/rocm/kernels.hip
       kernels/rocm/vision.hip
     # HIP's __fmul_rn and __fadd_rn are plain operators: without
@@ -139,6 +143,22 @@ if(TARGET mistral5_tekken_test)
   add_test(NAME mistral5.tokenizer COMMAND mistral5_tekken_test encode)
   set_tests_properties(mistral5.tokenizer PROPERTIES
     LABELS "mistral5;cpu;tokenizer;external-model"
+    SKIP_RETURN_CODE 77)
+endif()
+
+gufo_extension_target(
+  NAME mistral5_gguf_test
+  SOURCES
+    tests/gguf_test.cpp
+  LINK_LIBRARIES
+    gufo_mistral5
+    gufo_ext_runtime
+    ${_gufo_mistral5_test_libs}
+)
+if(TARGET mistral5_gguf_test)
+  add_test(NAME mistral5.gguf COMMAND mistral5_gguf_test)
+  set_tests_properties(mistral5.gguf PROPERTIES
+    LABELS "mistral5;cpu;external-model"
     SKIP_RETURN_CODE 77)
 endif()
 

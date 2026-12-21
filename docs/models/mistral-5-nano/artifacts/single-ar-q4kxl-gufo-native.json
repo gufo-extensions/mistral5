@@ -1,0 +1,242 @@
+{
+  "artifactType": "model-bench-table",
+  "fingerprint": {
+    "canonical": {
+      "cppStandard": "C++20",
+      "cpuArchitecture": "x86_64",
+      "cpuLogicalCores": 32,
+      "cpuModel": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+      "cpuPhysicalCores": 16,
+      "cxxCompiler": "GCC 15.2.0",
+      "gpuArchitecture": "gfx1151",
+      "gpuComputeUnits": 40,
+      "gpuDriver": "amdgpu",
+      "gpuName": "AMD Radeon 8060S Graphics",
+      "gpuPciId": "1002:1586",
+      "kernelRelease": "7.0.0-48-generic",
+      "memoryTotalBytes": 131738529792,
+      "memoryType": "LPDDR5X (Unified)",
+      "rocmVersion": "10.1.0",
+      "schemaVersion": "1.0.0"
+    },
+    "fingerprintId": "e31adfccd65bd32aca166911899d120f58d330436a235db0302a6fd8aa99dcbb",
+    "schemaVersion": "1.0.0"
+  },
+  "measuredOn": "2026-12-21",
+  "mode": null,
+  "model": {
+    "id": "Mistral 5 Nano 95B-A7B",
+    "variant": "q4kxl"
+  },
+  "notes": [
+    "pp2048/tg128; depth is a cached conversation prefix of synthetic text (8-token reply); measured turn task is recorded per row; tolerance max(32, 0.500%) on cache_n and prompt_n; actual counts per sample in rows",
+    "synthetic text: 1.167 tokens/word, template overhead 15 tokens"
+  ],
+  "referenceName": "llama.cpp",
+  "rows": {
+    "0": {
+      "command": "gufo serve --port 47153 --sessions 1 llm --model NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf --context 133760 --served-model-name bench --think off --max-pending-per-client 8",
+      "counts": [
+        {
+          "cache_n": 13,
+          "completion_sha256": "df5ee359c2fa9534df2e81e6204673aec6a640ffed3f3b69c29865530d6f8845",
+          "draft_n": 0,
+          "draft_n_accepted": 0,
+          "predicted_n": 128,
+          "prompt_n": 2025
+        },
+        {
+          "cache_n": 13,
+          "completion_sha256": "e7b13b1bc2506c3fe3084b4e5dcea0808ccc409c47f743ad1498e68c6464c6af",
+          "draft_n": 0,
+          "draft_n_accepted": 0,
+          "predicted_n": 128,
+          "prompt_n": 2065
+        },
+        {
+          "cache_n": 13,
+          "completion_sha256": "92006f38fedb7349f5b3a10bf10e15adaed1d5e33c6165378ef91024622b0120",
+          "draft_n": 0,
+          "draft_n_accepted": 0,
+          "predicted_n": 128,
+          "prompt_n": 2058
+        }
+      ],
+      "pp": 2298.16,
+      "pp_sd": 11.41,
+      "samples": 3,
+      "tg": 38.45,
+      "tg_sd": 0.08,
+      "workload": "prose"
+    },
+    "131072": {
+      "command": "gufo serve --port 47153 --sessions 1 llm --model NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf --context 133760 --served-model-name bench --think off --max-pending-per-client 8",
+      "counts": [
+        {
+          "cache_n": 131359,
+          "completion_sha256": "b25d7515839103e23570418ff2b4650cf3f065b6bdb07d1f8240d38cda269496",
+          "draft_n": 0,
+          "draft_n_accepted": 0,
+          "predicted_n": 128,
+          "prompt_n": 2032
+        },
+        {
+          "cache_n": 131359,
+          "completion_sha256": "44e6e6f21507fa54e4535096b310772650f16c89a63b1d797c0e9556563fb6fa",
+          "draft_n": 0,
+          "draft_n_accepted": 0,
+          "predicted_n": 128,
+          "prompt_n": 2042
+        },
+        {
+          "cache_n": 131359,
+          "completion_sha256": "6a18fcc3081df96b076fa3042fa22f3007f9bd5af4ad25c3a77a262943b1067a",
+          "draft_n": 0,
+          "draft_n_accepted": 0,
+          "predicted_n": 128,
+          "prompt_n": 2038
+        }
+      ],
+      "pp": 1951.96,
+      "pp_sd": 4.26,
+      "samples": 3,
+      "tg": 36.11,
+      "tg_sd": 0.08,
+      "workload": "prose"
+    },
+    "32768": {
+      "command": "gufo serve --port 47153 --sessions 1 llm --model NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf --context 133760 --served-model-name bench --think off --max-pending-per-client 8",
+      "counts": [
+        {
+          "cache_n": 32830,
+          "completion_sha256": "1a67b23c61558ddd366b540326a83d0f7700327278ffb22045a40a3c18b381fe",
+          "draft_n": 0,
+          "draft_n_accepted": 0,
+          "predicted_n": 128,
+          "prompt_n": 2022
+        },
+        {
+          "cache_n": 32830,
+          "completion_sha256": "72284d122ec4782010e6f047a4f70ddd463e7dd15da2745d31e3591b7eaf6d69",
+          "draft_n": 0,
+          "draft_n_accepted": 0,
+          "predicted_n": 128,
+          "prompt_n": 2055
+        },
+        {
+          "cache_n": 32830,
+          "completion_sha256": "c7f2e7f891166a9f6a6cfbf449507f0a3238265af0ac50162e42d36bbf6638ad",
+          "draft_n": 0,
+          "draft_n_accepted": 0,
+          "predicted_n": 128,
+          "prompt_n": 2031
+        }
+      ],
+      "pp": 2110.85,
+      "pp_sd": 53.74,
+      "samples": 3,
+      "tg": 37.88,
+      "tg_sd": 0.07,
+      "workload": "prose"
+    },
+    "65536": {
+      "command": "gufo serve --port 47153 --sessions 1 llm --model NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf --context 133760 --served-model-name bench --think off --max-pending-per-client 8",
+      "counts": [
+        {
+          "cache_n": 65657,
+          "completion_sha256": "9d8ba572e20e6a9697394309529969ca99557907454eaf140112043262d98818",
+          "draft_n": 0,
+          "draft_n_accepted": 0,
+          "predicted_n": 128,
+          "prompt_n": 2039
+        },
+        {
+          "cache_n": 65657,
+          "completion_sha256": "d7ec8d9639bf221d911f969385a3a3bbcd6d9b3caf8c93fc24246f3092c90c76",
+          "draft_n": 0,
+          "draft_n_accepted": 0,
+          "predicted_n": 128,
+          "prompt_n": 2041
+        },
+        {
+          "cache_n": 65657,
+          "completion_sha256": "157d36b6f88628fd0d40f06176fee270d82b8f393d33e3eeb5e27db8945d6828",
+          "draft_n": 0,
+          "draft_n_accepted": 0,
+          "predicted_n": 128,
+          "prompt_n": 2050
+        }
+      ],
+      "pp": 2048.68,
+      "pp_sd": 27.51,
+      "samples": 3,
+      "tg": 36.94,
+      "tg_sd": 0.07,
+      "workload": "prose"
+    },
+    "8192": {
+      "command": "gufo serve --port 47153 --sessions 1 llm --model NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf --context 133760 --served-model-name bench --think off --max-pending-per-client 8",
+      "counts": [
+        {
+          "cache_n": 8197,
+          "completion_sha256": "cb7f33458cb5690dc856b7ac2ca92360d188ac6b65ddde04d623b88427b2fb31",
+          "draft_n": 0,
+          "draft_n_accepted": 0,
+          "predicted_n": 128,
+          "prompt_n": 2031
+        },
+        {
+          "cache_n": 8197,
+          "completion_sha256": "0dcecef8067692ca76fe5c10374942530183271770fc29dbf7feeee3f9a8b14c",
+          "draft_n": 0,
+          "draft_n_accepted": 0,
+          "predicted_n": 128,
+          "prompt_n": 2041
+        },
+        {
+          "cache_n": 8197,
+          "completion_sha256": "3b7ad7e7cff14a3e47a9fcb1dd380de9f47cd078415dc13e2d999c5c0ac35af4",
+          "draft_n": 0,
+          "draft_n_accepted": 0,
+          "predicted_n": 128,
+          "prompt_n": 2047
+        }
+      ],
+      "pp": 2174.28,
+      "pp_sd": 11.46,
+      "samples": 3,
+      "tg": 38.33,
+      "tg_sd": 0.06,
+      "workload": "prose"
+    }
+  },
+  "schemaVersion": 1,
+  "server": {
+    "command": [
+      "gufo",
+      "serve",
+      "--port",
+      "47153",
+      "--sessions",
+      "1",
+      "llm",
+      "--model",
+      "NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+      "--context",
+      "133760",
+      "--served-model-name",
+      "bench",
+      "--think",
+      "off",
+      "--max-pending-per-client",
+      "8"
+    ]
+  },
+  "source": {
+    "buildMode": "nix-release",
+    "dirty": true,
+    "revision": "b4ffa663343bc76d565d554a91a4985e8fe005e7"
+  },
+  "table": "single-ar-q4kxl",
+  "target": "gufo-native"
+}

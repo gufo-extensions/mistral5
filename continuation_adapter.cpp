@@ -10,6 +10,7 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -194,8 +195,10 @@ Session& ContinuationAdapter::GetSession(cache::Slot& slot) {
   state.RequireIdle();
   return *state.session;
 }
+// The cache plans its grid checkpoints every 2048 tokens; the runner takes
+// those inside a prefill pass in place (Session::AppendThrough).
 cache::Capabilities ContinuationAdapter::GetCapabilities() const {
-  return {.continuation = true, .persistent_encoding = true};
+  return cache::Capabilities{.continuation = true, .persistent_encoding = true};
 }
 std::span<const cache::ComponentDescriptor> ContinuationAdapter::Components()
     const {
@@ -217,7 +220,16 @@ std::vector<cache::ComponentPosition> ContinuationAdapter::Positions(
   const auto& state = As(slot);
   if (!state.IsValid())
     throw std::logic_error("cannot query an invalid Mistral 5 slot");
-  return layout_.Positions(state.session->Position());
+  return layout_.Positions(state.session->CapturePosition());
+}
+std::vector<cache::ComponentPosition>
+ContinuationAdapter::PrefillCheckpointPositions(const cache::Slot& slot,
+                                                Rows boundary) const {
+  const auto& state = As(slot);
+  if (!state.IsValid() || boundary <= state.session->Position() ||
+      boundary > context_)
+    throw std::invalid_argument("unsupported Mistral 5 in-pass checkpoint");
+  return layout_.Positions(static_cast<std::uint32_t>(boundary));
 }
 std::vector<Rows> ContinuationAdapter::PlanPrefill(const cache::Slot& slot,
                                                    Rows first, Rows end) const {
@@ -350,7 +362,7 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
   if (component.descriptor.kind != cache::ComponentKind::kPrivateState ||
       offset > total || bytes.size() > total - offset)
     throw std::invalid_argument("invalid Mistral 5 private piece");
-  const auto position = state.session->Position();
+  const auto position = state.session->CapturePosition();
   std::array<std::byte, kContinuationMetadataBytes> host_metadata{};
   auto region = [&] {
     if (component.part == ContinuationPart::kMetadata) {
@@ -358,7 +370,13 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
       std::memcpy(host_metadata.data(), &metadata, sizeof(metadata));
       return Region{{{host_metadata.data(), 0, host_metadata.size(), true}}};
     }
-    // Every Append leaves the frontier's logits on the device.
+    // Every Append leaves the frontier's logits on the device; a screened
+    // head left only its candidates', so the whole row is computed first.
+    if (component.part == ContinuationPart::kLogits) {
+      std::string error;
+      if (!state.session->CompleteLogits(&error))
+        throw std::runtime_error("Mistral 5 logits capture failed: " + error);
+    }
     return PrivateRegion(state, component);
   }();
   return Transfer(

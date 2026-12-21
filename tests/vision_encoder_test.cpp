@@ -5,7 +5,9 @@
 //     carry embedding rows and compares them with the reference's BF16 path
 //     (`embeddings_bf16`) and FP32 path (`embeddings_fp32`): the GPU's
 //     distance to the FP32 path must stay near the BF16 reference's own.
-//     Also checks that encoding is deterministic.
+//     Also checks that encoding is deterministic. MODEL is the checkpoint
+//     directory or a GGUF trunk with its vision file (mmproj-*.gguf) beside
+//     it (spec gguf.md 6).
 //   mistral5_vision_encoder_test probe MODEL --image SPEC|FILE ...
 //       [--ref REF.safetensors] [--ref-fp32 REF.safetensors] [--repeat N]
 //     Times the encoder per image and, with `vision.py --save` files of the
@@ -31,6 +33,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -39,6 +42,7 @@
 
 #include "checkpoint.hpp"
 #include "config.hpp"
+#include "gguf_model.hpp"
 #include "kernels/rocm/device_model.hpp"
 #include "tests/vision_generate.hpp"
 #include "vision_image.hpp"
@@ -72,12 +76,23 @@ Loaded LoadVision(const std::string& model) {
   const auto t0 = std::chrono::steady_clock::now();
   std::string error;
   Loaded out;
-  auto config = m5::LoadConfig(model, &error);
-  Check(config.has_value(), "params.json: " + error);
-  out.config = *config;
-  out.source = m5::OpenConsolidatedCheckpoint(model, &error);
-  Check(out.source != nullptr, "checkpoint: " + error);
-  const auto weights = m5::BindVision(*out.source, out.config, &error);
+  std::optional<m5::VisionWeights> weights;
+  if (m5::IsGgufPath(model)) {
+    m5::GgufFiles files = m5::FindGgufSidecars(model);
+    files.mtp.clear();
+    auto gguf = m5::GgufModel::Open(files, &error);
+    Check(gguf != nullptr, "GGUF: " + error);
+    out.config = gguf->config();
+    weights = gguf->BindVision(&error);
+    out.source = std::move(gguf);
+  } else {
+    auto config = m5::LoadConfig(model, &error);
+    Check(config.has_value(), "params.json: " + error);
+    out.config = *config;
+    out.source = m5::OpenConsolidatedCheckpoint(model, &error);
+    Check(out.source != nullptr, "checkpoint: " + error);
+    weights = m5::BindVision(*out.source, out.config, &error);
+  }
   Check(weights.has_value(), "vision weights: " + error);
   out.vision =
       m5::rocm::DeviceVision::Upload(*weights, *out.source, out.config, &error);

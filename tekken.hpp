@@ -32,6 +32,13 @@ public:
   /// pattern below).
   [[nodiscard]] static std::shared_ptr<const Tekken> Load(
       std::string_view path, std::string* error = nullptr);
+  /// The tokenizer of `pieces` (ID -> special token name below
+  /// `num_special`, regular token bytes above, by rank), as a GGUF holds
+  /// them; nullopt with `error` when the ranks do not start with the 256
+  /// single bytes, a token is empty or two share their bytes.
+  [[nodiscard]] static std::shared_ptr<const Tekken> FromPieces(
+      std::vector<std::string> pieces, std::int32_t num_special,
+      std::string* error = nullptr);
 
   /// Regular tokens of `text`, no BOS or EOS. Malformed UTF-8 is encoded as
   /// if each maximal ill-formed subsequence were U+FFFD.

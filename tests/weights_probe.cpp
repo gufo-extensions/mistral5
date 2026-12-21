@@ -1,12 +1,18 @@
 // The MXINT8 copies of the checkpoint's BF16 matrices against the BF16
 // matrices, by the next-token distributions over texts (teacher-forced):
 //
-//   mistral5_weights_probe MODEL_DIR --weights mxint8|bf16
+//   mistral5_weights_probe MODEL [--weights mxint8|bf16]
 //                          (--save FILE | --compare FILE) [--tokens N]
-//                          TEXT...
+//                          [--prefill ROWS] TEXT...
 //
-// Each TEXT file's first N tokens (default 2048) after BOS run through
-// verify passes of eight tokens, which keep every position's logits.
+// MODEL is the checkpoint directory or a GGUF file (--weights, default
+// mxint8 as for the server, then has no effect). Each TEXT file's first N
+// tokens (default 2048) after BOS run through verify passes of eight tokens,
+// which keep every position's logits, or (--prefill) through prefill passes of
+// ROWS tokens, of which only each pass's last position counts: the matrix-core
+// products and the prefill attention, from 9 rows on. A file saved with
+// --prefill holds rows only at those positions, so compare it with the same
+// ROWS.
 // --save writes, per position, the 32 most likely next tokens with their
 // log probabilities and the log probability of the text's own next token.
 // --compare reads such a file (made with the other weights) and prints, per
@@ -23,6 +29,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -30,6 +37,7 @@
 #include <vector>
 
 #include "engine.hpp"
+#include "gguf_model.hpp"
 #include "tekken.hpp"
 
 namespace m5 = gufo::models::mistral5;
@@ -85,23 +93,30 @@ Row Summarize(std::span<const float> logits, std::int32_t next) {
 
 struct Text {
   std::vector<std::int32_t> tokens;  ///< BOS, then N tokens
-  std::vector<Row> rows;             ///< after tokens 0 .. N - 1
+  std::vector<Row> rows;             ///< after tokens `positions`
+  std::vector<std::size_t> positions;
   /// This run's log probabilities of the saved rows' tokens (--compare).
   std::vector<std::vector<float>> at_saved;
 };
 
-/// Runs `text.tokens` through the session; fills `text.rows` and, with
-/// `saved`, `text.at_saved`.
-void Run(m5::Session& session, std::size_t vocab, Text& text,
-         const Text* saved) {
+/// Runs `text.tokens` through the session, in verify passes or (`prefill`
+/// rows > 0) prefill passes; fills `text.rows` and, with `saved`,
+/// `text.at_saved`.
+void Run(m5::Session& session, std::size_t vocab, std::size_t prefill,
+         Text& text, const Text* saved) {
   std::string error;
   Check(session.Reset(&error), "reset: " + error);
   std::vector<float> logits(vocab);
   const auto record = [&](std::size_t position) {
     const std::int32_t next = text.tokens[position + 1];
     text.rows.push_back(Summarize(logits, next));
+    text.positions.push_back(position);
     if (saved != nullptr) {
       const Row& s = saved->rows[position];
+      Check(!std::isnan(s.next),
+            "the saved file has no row at position " +
+                std::to_string(position) +
+                ": compare with the --prefill it was saved with");
       std::vector<float> values(kTop);
       const float shift = text.rows.back().next - logits[next];  // -log Z
       for (std::size_t k = 0; k < kTop; ++k)
@@ -113,6 +128,22 @@ void Run(m5::Session& session, std::size_t vocab, Text& text,
         "append: " + error);
   record(0);
   const std::size_t last = text.tokens.size() - 1;  // positions 0 .. last-1
+  if (prefill > 0) {
+    for (std::size_t first = 1; first < last; first += prefill) {
+      const std::size_t count = std::min(prefill, last - first);
+      Check(session.Append(std::span(text.tokens.data() + first, count), logits,
+                           &error),
+            "append: " + error);
+      if (saved == nullptr) {
+        // A saved file keeps a row per position: NaN marks the skipped ones.
+        Row skipped;
+        skipped.next = std::numeric_limits<float>::quiet_NaN();
+        text.rows.insert(text.rows.end(), count - 1, skipped);
+      }
+      record(first + count - 1);
+    }
+    return;
+  }
   for (std::size_t first = 1; first < last; first += kPass) {
     const std::size_t count = std::min<std::size_t>(kPass, last - first);
     Check(session.Verify(std::span(text.tokens.data() + first, count), &error),
@@ -234,13 +265,14 @@ struct Stats {
 int main(int argc, char** argv) {
   try {
     if (argc < 2) {
-      std::cerr << "usage: mistral5_weights_probe MODEL_DIR --weights "
-                   "mxint8|bf16 (--save FILE | --compare FILE) [--tokens N] "
-                   "TEXT...\n";
+      std::cerr << "usage: mistral5_weights_probe MODEL [--weights "
+                   "mxint8|bf16] (--save FILE | --compare FILE) [--tokens N] "
+                   "[--prefill ROWS] TEXT...\n";
       return 2;
     }
     const std::string model_dir = argv[1];
-    std::string weights;
+    std::string weights = "mxint8";
+    std::size_t prefill = 0;
     std::string save;
     std::string compare;
     std::size_t tokens = 2048;
@@ -259,17 +291,19 @@ int main(int argc, char** argv) {
         compare = value();
       else if (a == "--tokens")
         tokens = std::stoul(value());
+      else if (a == "--prefill")
+        prefill = std::stoul(value());
       else
         files.push_back(a);
     }
     Check(weights == "mxint8" || weights == "bf16",
           "--weights takes mxint8 or bf16");
     Check(save.empty() != compare.empty(), "give --save or --compare");
+    Check(prefill == 0 || prefill > kPass, "--prefill takes more than 8 rows");
     Check(!files.empty() && tokens >= 2, "no texts");
 
     std::string error;
-    const auto tokenizer = m5::Tekken::Load(
-        (std::filesystem::path(model_dir) / "tekken.json").string(), &error);
+    const auto tokenizer = m5::LoadTokenizer(model_dir, &error);
     Check(tokenizer != nullptr, "tokenizer: " + error);
     std::vector<Text> texts(files.size());
     for (std::size_t f = 0; f < files.size(); ++f) {
@@ -308,12 +342,14 @@ int main(int argc, char** argv) {
 
     Stats all;
     for (std::size_t f = 0; f < texts.size(); ++f) {
-      Run(*session, vocab, texts[f], saved.empty() ? nullptr : &saved[f]);
+      Run(*session, vocab, prefill, texts[f],
+          saved.empty() ? nullptr : &saved[f]);
       if (saved.empty())
         continue;
       Stats one;
-      for (std::size_t p = 0; p < texts[f].rows.size(); ++p)
-        one.Add(saved[f].rows[p], texts[f].rows[p], texts[f].at_saved[p]);
+      for (std::size_t i = 0; i < texts[f].rows.size(); ++i)
+        one.Add(saved[f].rows[texts[f].positions[i]], texts[f].rows[i],
+                texts[f].at_saved[i]);
       one.Print(std::filesystem::path(files[f]).filename().string());
       all.Merge(one);
     }

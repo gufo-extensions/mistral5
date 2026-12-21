@@ -11,7 +11,10 @@
 #include <thread>
 #include <utility>
 
+#include "kernels/rocm/draft_head.hpp"
 #include "kernels/rocm/gemm.hpp"
+#include "kernels/rocm/gguf_repack.hpp"
+#include "kernels/rocm/head_screen.hpp"
 #include "quant.hpp"
 #include "vision_image.hpp"
 
@@ -34,11 +37,44 @@ struct Uploader {
   std::string error{};
 
   /// Padded rows arrive contiguously in a device bounce buffer through the
-  /// stager (which reads around the page cache) and are spread from there.
-  struct Spread {
-    std::size_t offset, rows, row_bytes, pitch;
-    void* dst;
+  /// stager (which reads around the page cache) and are spread from there,
+  /// or (GGUF blocks) repacked into the kernels' formats.
+  enum class Repack : std::uint8_t {
+    kCopy,
+    kQ8_0,
+    kMxfp4,
+    kMxfp4Planes,  ///< GGML MXFP4 blocks into pair planes
+    kPlanes,       ///< kMxfp4 codes into pair planes
+    kPlaneScales,  ///< E8M0 scales into the pair planes' scale words
   };
+  struct Spread {
+    std::size_t offset{0}, rows{0}, row_bytes{0}, pitch{0};
+    void* dst{nullptr};
+    Repack repack{Repack::kCopy};
+    int cols{0};
+    std::uint64_t first{0};  ///< stored row of the first bounced row
+    std::int64_t row0{0};    ///< destination row of the model's row 0
+    UpdateOrder order{};
+    void* scales{nullptr};
+    std::int64_t plane_rows{0};  ///< rows of a pair-plane expert
+  };
+  /// Column copies (DenseMatrix::col_codes) built once every weight is on
+  /// the device.
+  struct ColumnBuild {
+    DenseMatrix source;
+    std::uint8_t* codes{nullptr};
+    std::uint8_t* scales{nullptr};
+  };
+  std::vector<ColumnBuild> column_builds{};
+  /// The draft head's sign copy, built with the column copies.
+  struct SignBuild {
+    DenseMatrix source;
+    std::uint32_t* bits;
+    float* scale;
+  };
+  std::optional<SignBuild> sign_build{};
+  /// The output head's Q4 screen, built with the column copies.
+  bool screen_build{false};
   static constexpr std::size_t kBounceBytes = std::size_t{256} << 20;
   std::uint8_t* bounce{nullptr};
   std::size_t bounce_used{0};
@@ -88,6 +124,14 @@ struct Uploader {
   void CopyPitched(const std::byte* src, std::size_t rows,
                    std::size_t row_bytes, std::size_t pitch, void* dst,
                    const std::string& what) {
+    Bounce(src, rows, row_bytes, {.pitch = pitch, .dst = dst}, what);
+  }
+
+  /// `rows` stored rows of `row_bytes` bytes from mapped weights through
+  /// the bounce buffer, then spread or repacked as `how` says (its offset,
+  /// rows, row_bytes and first are filled in per chunk).
+  void Bounce(const std::byte* src, std::size_t rows, std::size_t row_bytes,
+              Spread how, const std::string& what) {
     if (measure || !ok())
       return;
     if (bounce == nullptr && hipMalloc(reinterpret_cast<void**>(&bounce),
@@ -109,8 +153,14 @@ struct Uploader {
           error = "upload failed for " + what;
         return;
       }
-      spreads.push_back({bounce_used, n, row_bytes, pitch,
-                         static_cast<std::uint8_t*>(dst) + r * pitch});
+      Spread chunk = how;
+      chunk.offset = bounce_used;
+      chunk.rows = n;
+      chunk.row_bytes = row_bytes;
+      chunk.first = r;
+      if (how.repack == Repack::kCopy)
+        chunk.dst = static_cast<std::uint8_t*>(how.dst) + r * how.pitch;
+      spreads.push_back(chunk);
       bounce_used += n * row_bytes;
       r += n;
     }
@@ -124,9 +174,49 @@ struct Uploader {
     if (!stager->Finish(&wait_error) && ok())
       error = wait_error.empty() ? "weight upload failed" : wait_error;
     for (const Spread& s : spreads) {
-      if (ok() && hipMemcpy2D(s.dst, s.pitch, bounce + s.offset, s.row_bytes,
-                              s.row_bytes, s.rows,
-                              hipMemcpyDeviceToDevice) != hipSuccess)
+      if (!ok())
+        break;
+      hipError_t e = hipSuccess;
+      switch (s.repack) {
+        case Repack::kCopy:
+          e = hipMemcpy2D(s.dst, s.pitch, bounce + s.offset, s.row_bytes,
+                          s.row_bytes, s.rows, hipMemcpyDeviceToDevice);
+          break;
+        case Repack::kQ8_0:
+          e = RepackQ8_0(bounce + s.offset, static_cast<std::int64_t>(s.first),
+                         static_cast<std::int64_t>(s.rows), s.cols,
+                         {.heads = static_cast<int>(s.order.heads),
+                          .updates = static_cast<int>(s.order.updates),
+                          .per_update = static_cast<int>(s.order.per_update)},
+                         s.row0, static_cast<std::uint8_t*>(s.dst), s.pitch,
+                         static_cast<std::uint16_t*>(s.scales), nullptr);
+          break;
+        case Repack::kMxfp4:
+          // Experts are repacked in stored order: the rows of this chunk.
+          e = RepackMxfp4(
+              bounce + s.offset, static_cast<std::int64_t>(s.rows), s.cols,
+              static_cast<std::uint8_t*>(s.dst) + s.first * s.pitch, s.pitch,
+              static_cast<std::uint8_t*>(s.scales) +
+                  s.first * static_cast<std::size_t>(s.cols / 32),
+              nullptr);
+          break;
+        case Repack::kMxfp4Planes:
+        case Repack::kPlanes:
+          e = RepackMxfp4Planes(bounce + s.offset,
+                                s.repack == Repack::kMxfp4Planes,
+                                static_cast<std::int64_t>(s.first),
+                                static_cast<std::int64_t>(s.rows), s.cols,
+                                s.plane_rows, static_cast<std::uint8_t*>(s.dst),
+                                static_cast<std::uint8_t*>(s.scales), nullptr);
+          break;
+        case Repack::kPlaneScales:
+          e = PlaneScales(bounce + s.offset, static_cast<std::int64_t>(s.first),
+                          static_cast<std::int64_t>(s.rows), s.cols,
+                          s.plane_rows, static_cast<std::uint8_t*>(s.dst),
+                          nullptr);
+          break;
+      }
+      if (e != hipSuccess)
         error = "padded upload failed";
     }
     if (ok() && hipDeviceSynchronize() != hipSuccess)
@@ -144,6 +234,37 @@ struct Uploader {
     std::uint16_t raw = 0;
     std::memcpy(&raw, t.data + i * 2, 2);
     return FromBf16(raw);
+  }
+
+  /// Element (r, c) of a matrix of `cols` columns in the model's row order.
+  static float StoredAt(const TensorRef& t, std::uint64_t r, std::uint64_t c,
+                        std::uint64_t cols) {
+    return StoredFloat(t, t.order.StoredRow(r) * cols + c);
+  }
+
+  /// A BF16 or F32 matrix as BF16 rows in the model's order: F32 narrowed
+  /// when every value is a BF16 value (spec gguf.md 3.4), else an error.
+  bool HostBf16(const TensorRef& t, std::uint64_t rows, std::uint64_t cols,
+                std::vector<std::uint16_t>* out) {
+    out->resize(rows * cols);
+    for (std::uint64_t r = 0; r < rows; ++r) {
+      const std::uint64_t stored = t.order.StoredRow(r);
+      if (t.dtype == StoredType::kBF16) {
+        std::memcpy(out->data() + r * cols, t.data + stored * cols * 2,
+                    cols * 2);
+        continue;
+      }
+      for (std::uint64_t c = 0; c < cols; ++c) {
+        std::uint32_t bits = 0;
+        std::memcpy(&bits, t.data + (stored * cols + c) * 4, 4);
+        if ((bits & 0xFFFFU) != 0) {
+          error = t.name + " holds F32 values that are not BF16 values";
+          return false;
+        }
+        (*out)[r * cols + c] = static_cast<std::uint16_t>(bits >> 16);
+      }
+    }
+    return true;
   }
 
   /// FP32 copies of BF16 or F32 vectors, concatenated.
@@ -164,6 +285,12 @@ struct Uploader {
         error = t->name + " is neither BF16 nor F32";
         return nullptr;
       }
+      if (!t->order.identity() && t->shape.size() == 2) {
+        for (std::uint64_t r = 0; r < t->shape[0]; ++r)
+          for (std::uint64_t c = 0; c < t->shape[1]; ++c)
+            host.push_back(StoredAt(*t, r, c, t->shape[1]));
+        continue;
+      }
       for (std::size_t i = 0; i < t->Elements(); ++i)
         host.push_back(StoredFloat(*t, i));
     }
@@ -178,7 +305,8 @@ struct Uploader {
     Bf16Matrix m;
     std::string what;
     for (const TensorRef* t : parts) {
-      if (t->dtype != StoredType::kBF16 || t->shape.size() != 2 ||
+      if ((t->dtype != StoredType::kBF16 && t->dtype != StoredType::kF32) ||
+          t->blocks != GgmlBlocks::kNone || t->shape.size() != 2 ||
           (m.cols != 0 && static_cast<int>(t->shape[1]) != m.cols)) {
         error = t->name + " cannot be stacked as a BF16 matrix";
         return m;
@@ -196,11 +324,25 @@ struct Uploader {
         Allocate(static_cast<std::size_t>(m.rows) * pitch, what));
     std::size_t offset = 0;
     for (const TensorRef* t : parts) {
-      const std::size_t rows = t->bytes / row_bytes;
-      if (pitch == row_bytes)
+      const std::size_t rows = t->shape[0];
+      if (t->dtype != StoredType::kBF16 || !t->order.identity()) {
+        // GGUF: widened to F32 or stored update-major; narrowed or
+        // reordered on the host.
+        if (!measure && ok()) {
+          std::vector<std::uint16_t> host;
+          if (!HostBf16(*t, rows, static_cast<std::uint64_t>(m.cols), &host))
+            return m;
+          std::vector<std::uint8_t> padded(rows * pitch, 0);
+          for (std::size_t r = 0; r < rows; ++r)
+            std::memcpy(padded.data() + r * pitch, host.data() + r * m.cols,
+                        row_bytes);
+          CopyHost(padded.data(), padded.size(), dst + offset, t->name);
+        }
+      } else if (pitch == row_bytes) {
         CopyStored(*t, dst + offset);
-      else
+      } else {
         CopyPitched(t->data, rows, row_bytes, pitch, dst + offset, t->name);
+      }
       offset += rows * pitch;
     }
     m.data = reinterpret_cast<const std::uint16_t*>(dst);
@@ -208,8 +350,19 @@ struct Uploader {
   }
 
   /// MXFP8 linears with equal columns, quantized on the host and stacked.
-  Mxfp8Matrix Mxfp8(std::initializer_list<const Mxfp8Linear*> parts) {
-    Mxfp8Matrix m;
+  DenseMatrix Mxfp8(std::initializer_list<const Mxfp8Linear*> parts) {
+    // A GGUF's requantized linears (Q8_0 or BF16, no scales).
+    if (parts.size() > 0 && (*parts.begin())->scale == nullptr) {
+      if (parts.size() == 1)
+        return Dense({(*parts.begin())->weight});
+      if (parts.size() == 3) {
+        const Mxfp8Linear* const* p = parts.begin();
+        return Dense({p[0]->weight, p[1]->weight, p[2]->weight});
+      }
+      error = "unexpected stack of GGUF linears";
+      return {};
+    }
+    DenseMatrix m{.format = WeightFormat::kMxfp8};
     std::string what;
     for (const Mxfp8Linear* l : parts) {
       const TensorRef& w = *l->weight;
@@ -228,8 +381,8 @@ struct Uploader {
         Allocate(static_cast<std::size_t>(m.rows) * pitch, what));
     auto* exps = static_cast<std::uint8_t*>(
         Allocate(static_cast<std::size_t>(m.rows) * blocks, what + " scales"));
-    m.codes = codes;
-    m.exponents = exps;
+    m.data = codes;
+    m.scales = exps;
     if (measure || !ok())
       return m;
     std::vector<std::uint8_t> host_codes(static_cast<std::size_t>(m.rows) *
@@ -321,7 +474,7 @@ struct Uploader {
     auto* exps =
         static_cast<std::uint8_t*>(Allocate(rows * blocks, what + " scales"));
     m.data = codes;
-    m.exponents = exps;
+    m.scales = exps;
     if (measure || !ok())
       return m;
     std::vector<std::uint8_t> host_codes(rows * pitch);
@@ -332,10 +485,10 @@ struct Uploader {
       const bool done = ParallelRows(
           part_rows, [&](std::size_t r0, std::size_t r1, std::string* e) {
             for (std::size_t r = r0; r < r1; ++r) {
-              if (!QuantizeMxint8Rows(t->data + r * cols * 2, 1, cols,
-                                      host_codes.data() + (row0 + r) * pitch,
-                                      host_exps.data() + (row0 + r) * blocks,
-                                      e)) {
+              if (!QuantizeMxint8Rows(
+                      t->data + t->order.StoredRow(r) * cols * 2, 1, cols,
+                      host_codes.data() + (row0 + r) * pitch,
+                      host_exps.data() + (row0 + r) * blocks, e)) {
                 *e = t->name + ": " + *e;
                 return;
               }
@@ -350,8 +503,188 @@ struct Uploader {
     return m;
   }
 
-  /// A product matrix of BF16 weights: MXINT8 unless `bf16_weights`.
+  /// Q8_0 matrices with equal columns, stacked by rows (spec gguf.md 4.1):
+  /// biased codes, rows ProductPitch apart (`product`) or contiguous, and
+  /// F16 scales, repacked on the device in the model's row order. A BF16 or
+  /// F32 part (the indexer's `proj` beside its Q8_0 keys) is quantized to
+  /// Q8_0 on the host, as GGML does (gguf.md 3.4).
+  DenseMatrix Q8_0(std::initializer_list<const TensorRef*> parts,
+                   bool product = true) {
+    DenseMatrix m{.format = WeightFormat::kQ8_0};
+    std::string what;
+    for (const TensorRef* t : parts) {
+      const bool plain =
+          t->blocks == GgmlBlocks::kNone &&
+          (t->dtype == StoredType::kBF16 || t->dtype == StoredType::kF32);
+      if ((t->blocks != GgmlBlocks::kQ8_0 && !plain) || t->shape.size() != 2 ||
+          t->shape[1] % kProductStep != 0 ||
+          (m.cols != 0 && static_cast<int>(t->shape[1]) != m.cols)) {
+        error = t->name + " cannot be stacked as a Q8_0 matrix";
+        return m;
+      }
+      m.cols = static_cast<int>(t->shape[1]);
+      m.rows += static_cast<int>(t->shape[0]);
+      what += (what.empty() ? "" : "+") + t->name;
+    }
+    const auto cols = static_cast<std::size_t>(m.cols);
+    const auto rows = static_cast<std::size_t>(m.rows);
+    const auto pitch =
+        product ? static_cast<std::size_t>(ProductPitch(m.cols)) : cols;
+    m.pitch = static_cast<int>(pitch);
+    auto* codes = static_cast<std::uint8_t*>(Allocate(rows * pitch, what));
+    auto* scales = static_cast<std::uint8_t*>(
+        Allocate(rows * (cols / 32) * 2, what + " scales"));
+    m.data = codes;
+    m.scales = scales;
+    std::int64_t row0 = 0;
+    for (const TensorRef* t : parts) {
+      if (t->blocks != GgmlBlocks::kQ8_0) {
+        if (!measure && ok()) {
+          const std::size_t part_rows = t->shape[0];
+          std::vector<std::uint8_t> host_codes(part_rows * pitch, 128);
+          std::vector<std::uint16_t> host_scales(part_rows * (cols / 32));
+          std::vector<float> row(cols);
+          for (std::size_t r = 0; r < part_rows; ++r) {
+            for (std::size_t c = 0; c < cols; ++c)
+              row[c] = StoredAt(*t, r, c, cols);
+            QuantizeQ8_0Row(row.data(), cols, host_codes.data() + r * pitch,
+                            host_scales.data() + r * (cols / 32));
+          }
+          CopyHost(host_codes.data(), host_codes.size(),
+                   codes + static_cast<std::size_t>(row0) * pitch, t->name);
+          CopyHost(host_scales.data(), host_scales.size() * 2,
+                   scales + static_cast<std::size_t>(row0) * (cols / 32) * 2,
+                   t->name);
+        }
+        row0 += static_cast<std::int64_t>(t->shape[0]);
+        continue;
+      }
+      Bounce(t->data, t->shape[0], cols / 32 * 34,
+             {.pitch = pitch,
+              .dst = codes,
+              .repack = Repack::kQ8_0,
+              .cols = m.cols,
+              .row0 = row0,
+              .order = t->order,
+              .scales = scales},
+             t->name);
+      row0 += static_cast<std::int64_t>(t->shape[0]);
+    }
+    return m;
+  }
+
+  /// Gives `m` (the second matrix of a ReLU^2 FFN) its column copy for the
+  /// decode products, where its format and shape allow one.
+  void Columns(DenseMatrix* m, const std::string& what) {
+    if (!ok() || m->format == WeightFormat::kBf16 || m->rows % 4 != 0 ||
+        m->cols % (32 * kColumnSlices) != 0)
+      return;
+    const auto rows = static_cast<std::size_t>(m->rows);
+    const auto cols = static_cast<std::size_t>(m->cols);
+    auto* codes =
+        static_cast<std::uint8_t*>(Allocate(rows * cols, what + " columns"));
+    auto* scales = static_cast<std::uint8_t*>(Allocate(
+        rows * (cols / 32) * (m->format == WeightFormat::kQ8_0 ? 2 : 1),
+        what + " column scales"));
+    if (measure || !ok())
+      return;
+    column_builds.push_back({*m, codes, scales});
+    m->col_codes = codes;
+    m->col_scales = scales;
+  }
+
+  /// The sign copy of the MTP draft head, when it can have one.
+  void Signs(DeviceMtp* m) {
+    if (!ok() || !SignCopySupported(m->draft_head))
+      return;
+    const auto rows = static_cast<std::size_t>(m->draft_head.rows);
+    const auto cols = static_cast<std::size_t>(m->draft_head.cols);
+    auto* bits = static_cast<std::uint32_t*>(
+        Allocate(rows * (cols / 32) * 4, "draft head signs"));
+    auto* scale =
+        static_cast<float*>(Allocate(rows * sizeof(float), "draft head signs"));
+    if (measure || !ok())
+      return;
+    sign_build = SignBuild{m->draft_head, bits, scale};
+    m->draft_signs = {.bits = bits,
+                      .scale = scale,
+                      .rows = m->draft_head.rows,
+                      .cols = m->draft_head.cols};
+  }
+
+  /// The output head's Q4 screen (greedy decoding and verification), when
+  /// it can have one.
+  void Screen() {
+    const DenseMatrix& head = model->output_;
+    if (!ok() || !ScreenSupported(head))
+      return;
+    auto* codes = static_cast<std::uint8_t*>(
+        Allocate(ScreenCodeBytes(head), "head screen"));
+    auto* scales = static_cast<std::uint16_t*>(
+        Allocate(ScreenScaleBytes(head), "head screen scales"));
+    auto* bound = static_cast<float*>(
+        Allocate(ScreenBoundBytes(head), "head screen bounds"));
+    if (measure || !ok())
+      return;
+    model->head_screen_ = {.codes = codes,
+                           .scales = scales,
+                           .bound = bound,
+                           .rows = head.rows,
+                           .cols = head.cols};
+    screen_build = true;
+  }
+
+  /// Builds the column copies, the sign copy and the head screen (after
+  /// SpreadBounced and the stager's Finish).
+  void BuildDerivedCopies() {
+    for (const ColumnBuild& b : column_builds) {
+      if (!ok())
+        break;
+      if (BuildColumns(b.source, b.codes, b.scales, nullptr) != hipSuccess)
+        error = "column copy failed";
+    }
+    if (ok() && sign_build &&
+        BuildSignCopy(sign_build->source, sign_build->bits, sign_build->scale,
+                      nullptr) != hipSuccess)
+      error = "draft head sign copy failed";
+    if (ok() && screen_build &&
+        BuildScreen(model->output_, model->head_screen_, nullptr) != hipSuccess)
+      error = "head screen failed";
+    if (ok() && (!column_builds.empty() || sign_build || screen_build) &&
+        hipDeviceSynchronize() != hipSuccess)
+      error = "derived copies failed";
+    column_builds.clear();
+    sign_build.reset();
+    screen_build = false;
+    // The experts whose scales fold exactly into F16 weights.
+    const auto fold = [&](Mxfp4Experts& m) {
+      bool exact = false;
+      if (ok() && m.codes != nullptr &&
+          FoldExact(m, &exact, nullptr) != hipSuccess)
+        error = "expert fold check failed";
+      m.fold = exact;
+    };
+    if (model != nullptr) {
+      for (DeviceBlock& b : model->blocks_) {
+        if (b.block.ffn == FfnKind::kMoe) {
+          fold(b.moe.w1);
+          fold(b.moe.w2);
+        }
+      }
+      if (model->mtp_) {
+        fold(model->mtp_->moe.w1);
+        fold(model->mtp_->moe.w2);
+      }
+    }
+  }
+
+  /// A product matrix: a GGUF's Q8_0 as it is; BF16 weights as MXINT8
+  /// unless `bf16_weights`.
   DenseMatrix Dense(std::initializer_list<const TensorRef*> parts) {
+    if (std::any_of(parts.begin(), parts.end(), [](const TensorRef* t) {
+          return t->blocks == GgmlBlocks::kQ8_0;
+        }))
+      return Q8_0(parts);
     if (!bf16_weights)
       return Mxint8(parts);
     const Bf16Matrix b = Bf16(parts);
@@ -370,6 +703,10 @@ struct Uploader {
       return m;
     }
     const Mxfp4Linear& l0 = first ? experts[0].w1 : experts[0].w2;
+    if (l0.codes->blocks == GgmlBlocks::kMxfp4)
+      return GgufExperts(experts, first, what);
+    if (!first)
+      return PlaneExperts(experts, what);
     m.experts = static_cast<int>(experts.size());
     m.rows = static_cast<int>(l0.codes->shape[0]);
     m.cols = static_cast<int>(l0.codes->shape[1] * 2);
@@ -404,11 +741,123 @@ struct Uploader {
     return m;
   }
 
+  /// The checkpoint's down experts in pair planes (kMxfp4Planes), repacked
+  /// on the device from the stored rows.
+  Mxfp4Experts PlaneExperts(const std::vector<ExpertWeights>& experts,
+                            const std::string& what) {
+    Mxfp4Experts m;
+    const Mxfp4Linear& l0 = experts[0].w2;
+    m.experts = static_cast<int>(experts.size());
+    m.rows = static_cast<int>(l0.codes->shape[0]);
+    m.cols = static_cast<int>(l0.codes->shape[1] * 2);
+    m.format = WeightFormat::kMxfp4Planes;
+    const std::size_t code_bytes = l0.codes->bytes;
+    const std::size_t scale_bytes = l0.scales->bytes;
+    if (m.cols % 128 != 0 ||
+        code_bytes != static_cast<std::size_t>(m.rows) * (m.cols / 2) ||
+        scale_bytes != static_cast<std::size_t>(m.rows) * (m.cols / 32)) {
+      error = what + " has an unexpected shape";
+      return m;
+    }
+    auto* codes =
+        static_cast<std::uint8_t*>(Allocate(code_bytes * experts.size(), what));
+    auto* scales = static_cast<std::uint8_t*>(
+        Allocate(scale_bytes * experts.size(), what + " scales"));
+    m.codes = codes;
+    m.scales = scales;
+    for (std::size_t e = 0; e < experts.size() && ok(); ++e) {
+      const Mxfp4Linear& l = experts[e].w2;
+      if (l.codes->bytes != code_bytes || l.scales->bytes != scale_bytes) {
+        error = l.codes->name + " differs in size from expert 0";
+        return m;
+      }
+      Bounce(l.codes->data, static_cast<std::size_t>(m.rows),
+             static_cast<std::size_t>(m.cols) / 2,
+             {.dst = codes + e * code_bytes,
+              .repack = Repack::kPlanes,
+              .cols = m.cols,
+              .plane_rows = m.rows},
+             l.codes->name);
+      Bounce(l.scales->data, static_cast<std::size_t>(m.rows),
+             static_cast<std::size_t>(m.cols) / 32,
+             {.dst = scales + e * scale_bytes,
+              .repack = Repack::kPlaneScales,
+              .cols = m.cols,
+              .plane_rows = m.rows},
+             l.scales->name);
+    }
+    return m;
+  }
+
+  /// A GGUF's experts (GGML MXFP4 blocks, [rows, cols] per expert) in
+  /// Mxfp4Experts' layout (the down matrices in pair planes), repacked on
+  /// the device (spec gguf.md 4.2).
+  Mxfp4Experts GgufExperts(const std::vector<ExpertWeights>& experts,
+                           bool first, const std::string& what) {
+    Mxfp4Experts m;
+    const TensorRef& t0 = *(first ? experts[0].w1 : experts[0].w2).codes;
+    m.experts = static_cast<int>(experts.size());
+    m.rows = static_cast<int>(t0.shape[0]);
+    m.cols = static_cast<int>(t0.shape[1]);
+    const std::size_t row_bytes = static_cast<std::size_t>(m.cols) / 2;
+    const auto pitch =
+        static_cast<std::size_t>(ProductPitch(static_cast<int>(row_bytes)));
+    const std::size_t expert_bytes = static_cast<std::size_t>(m.rows) * pitch;
+    const std::size_t scale_bytes = static_cast<std::size_t>(m.rows) *
+                                    (static_cast<std::size_t>(m.cols) / 32);
+    const bool planes = !first;
+    if (planes && m.cols % 128 != 0) {
+      error = what + " has an unexpected shape";
+      return m;
+    }
+    m.pitch = planes ? 0 : static_cast<int>(pitch);
+    m.format = planes ? WeightFormat::kMxfp4Planes : WeightFormat::kMxfp4;
+    const std::size_t stride =
+        planes ? static_cast<std::size_t>(m.rows) * row_bytes : expert_bytes;
+    auto* codes =
+        static_cast<std::uint8_t*>(Allocate(stride * experts.size(), what));
+    auto* scales = static_cast<std::uint8_t*>(
+        Allocate(scale_bytes * experts.size(), what + " scales"));
+    m.codes = codes;
+    m.scales = scales;
+    for (std::size_t e = 0; e < experts.size() && ok(); ++e) {
+      const TensorRef& t = *(first ? experts[e].w1 : experts[e].w2).codes;
+      if (t.blocks != GgmlBlocks::kMxfp4 || t.shape != t0.shape) {
+        error = t.name + " differs in type or shape from expert 0";
+        return m;
+      }
+      Bounce(t.data, t.shape[0], static_cast<std::size_t>(m.cols) / 32 * 17,
+             {.pitch = pitch,
+              .dst = codes + e * stride,
+              .repack = planes ? Repack::kMxfp4Planes : Repack::kMxfp4,
+              .cols = m.cols,
+              .scales = scales + e * scale_bytes,
+              .plane_rows = m.rows},
+             t.name);
+    }
+    return m;
+  }
+
   ConnectionFactors Factors(const Connection& c) {
     ConnectionFactors f;
     const int n = static_cast<int>(config.wide_residual.num_residuals);
     if (n != 3 || c.read == nullptr || c.read->Elements() != 3) {
       error = "connections must have three streams";
+      return f;
+    }
+    if (c.factors) {
+      // A GGUF stores the factors (spec gguf.md 3.2); retention as the
+      // diagonal of a matrix.
+      for (int s = 0; s < 3; ++s) {
+        f.read[s] = StoredFloat(*c.read, s);
+        if (c.write != nullptr && c.retention != nullptr) {
+          f.omega[s] = StoredFloat(*c.write, s);
+          f.rho[s] = StoredFloat(*c.retention, s * 4);
+          for (int j = 0; j < 3; ++j)
+            if (j != s && StoredFloat(*c.retention, s * 3 + j) != 0.0F)
+              error = c.retention->name + " is not diagonal";
+        }
+      }
       return f;
     }
     auto sigmoid = [](float x) { return 1.0F / (1.0F + std::exp(-x)); };
@@ -440,6 +889,7 @@ struct Uploader {
     m.up = Dense({w.up_proj});
     m.shared_w1 = Mxfp8({&w.shared_w1});
     m.shared_w2 = Mxfp8({&w.shared_w2});
+    Columns(&m.shared_w2, what + " shared w2");
     m.w1 = Experts(w.experts, true, what + " experts w1");
     m.w2 = Experts(w.experts, false, what + " experts w2");
     return m;
@@ -462,7 +912,16 @@ struct Uploader {
     DeviceGdp g;
     g.in = Dense({w.wq, w.wk, w.wv, w.wo_gate, w.w_decay, w.w_beta});
     g.conv = Floats({w.q_conv, w.k_conv, w.v_conv});
-    g.a_log = Floats({w.a_log});
+    if (w.a != nullptr) {
+      g.a = Floats({w.a});
+    } else {
+      // -exp(A_log) with the kernels' expf (the recurrence computed it so).
+      g.a = Floats({w.a_log});
+      if (!measure && ok() &&
+          NegExp(const_cast<float*>(g.a), static_cast<int>(w.a_log->Elements()),
+                 nullptr) != hipSuccess)
+        error = "upload failed for " + w.a_log->name;
+    }
     g.dt_bias = Floats({w.dt_bias});
     g.o_norm = Floats({w.o_norm});
     g.out = Dense({w.wo});
@@ -471,7 +930,9 @@ struct Uploader {
 
   void Mtp(const MtpWeights& w, const TensorRef& output) {
     DeviceMtp& m = model->mtp_.emplace();
-    m.draft_head = bf16_weights ? Mxint8({&output}) : model->output_;
+    m.draft_head = model->output_.format == WeightFormat::kBf16
+                       ? Mxint8({&output})
+                       : model->output_;
     m.linear = Mxfp8({&w.linear});
     m.norm_e = Floats({w.norm_e});
     m.norm_h = Floats({w.norm_h});
@@ -481,14 +942,26 @@ struct Uploader {
     m.ffn_norm = Floats({w.ffn_norm});
     m.shortcut_norm = Floats({w.moe.pre_norm});
     m.moe = Moe(w.moe, "MTP");
+    Signs(&m);
   }
 
   void Model(const CheckpointWeights& w, bool mtp) {
-    model->embeddings_ = Bf16({w.embeddings}, false);
+    if (w.embeddings->blocks == GgmlBlocks::kQ8_0) {
+      model->embeddings_ = Q8_0({w.embeddings}, false);
+    } else {
+      const Bf16Matrix e = Bf16({w.embeddings}, false);
+      model->embeddings_ = {.format = WeightFormat::kBf16,
+                            .data = e.data,
+                            .rows = e.rows,
+                            .cols = e.cols,
+                            .pitch = e.pitch * 2};
+    }
     model->output_ = Dense({w.output});
+    Screen();
     model->final_norm_ = Floats({w.final_norm});
     Connection readout;
     readout.read = w.readout;
+    readout.factors = w.factors;
     model->readout_ = Factors(readout);
     model->blocks_.clear();
     model->blocks_.resize(w.blocks.size());
@@ -509,6 +982,7 @@ struct Uploader {
       if (b.moe) {
         Connection reader;
         reader.read = b.moe_reader;
+        reader.factors = w.factors;
         d.shortcut = Factors(reader);
         d.shortcut_norm = Floats({b.moe->pre_norm});
         d.moe = Moe(*b.moe, "block " + std::to_string(i));
@@ -516,6 +990,7 @@ struct Uploader {
       if (b.dense) {
         d.dense_w1 = Mxfp8({&b.dense->w1});
         d.dense_w2 = Mxfp8({&b.dense->w2});
+        Columns(&d.dense_w2, "block " + std::to_string(i) + " dense w2");
       }
     }
     if (mtp && ok()) {
@@ -540,6 +1015,14 @@ struct VisionUploader {
       up.error = t->name + " does not hold 3 x 14 x 14 values per row";
       return m;
     }
+    std::vector<std::uint16_t> narrowed;
+    const std::byte* source = t->data;
+    if (t->dtype != StoredType::kBF16 && !up.measure && up.ok()) {
+      // A GGUF's F32 patch convolution (spec gguf.md 6).
+      if (!up.HostBf16(*t, static_cast<std::uint64_t>(rows), values, &narrowed))
+        return m;
+      source = reinterpret_cast<const std::byte*>(narrowed.data());
+    }
     m.rows = rows;
     m.cols = kVisionPatchColumns;
     const auto pitch =
@@ -552,8 +1035,7 @@ struct VisionUploader {
       return m;
     std::vector<std::uint8_t> host(static_cast<std::size_t>(rows) * pitch, 0);
     for (int r = 0; r < rows; ++r)
-      std::memcpy(host.data() + r * pitch, t->data + r * values * 2,
-                  values * 2);
+      std::memcpy(host.data() + r * pitch, source + r * values * 2, values * 2);
     up.CopyHost(host.data(), host.size(), dst, t->name);
     return m;
   }
@@ -641,6 +1123,8 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   upload.SpreadBounced();
   std::string finish_error;
   const bool finished = stager->Finish(&finish_error);
+  if (finished)
+    upload.BuildDerivedCopies();
   if (!upload.ok())
     return fail(upload.error);
   if (!finished)

@@ -3,51 +3,72 @@
 A Gufo source extension for Mistral 5 Nano Preview (`mistralai/NemoChonk-Nano-95B-A7B-Preview`,
 95.2B parameters, 6.7B active per token) on AMD Strix Halo (`gfx1151`).
 
-> **Status:** 0.3.0 builds against Gufo 0.43.0 (extension
-> API 0.3). The model runs through `gufo serve llm`: chat with reasoning,
-> images, tool calls, structured output, drafting with the model's own
-> multi-token prediction module, and Gufo's prompt cache. Not yet: decoding
-> several sessions in one pass, GGUF files. See
-> [quality](docs/models/mistral-5-nano/QUALITY.md),
-> [benchmarks](docs/models/mistral-5-nano/BENCHMARKS.md) and the known limits
-> below.
+> **Status: deprecated.** 0.4.0 is the last release. Gufo 0.44.0 supports
+> the model itself (gufo-org/gufo#2176), with images, and decodes several
+> sessions in one pass: use Gufo's built-in support with Unsloth's GGUF
+> files. Gufo 0.44.0 and later refuse to install 0.4.0 (see [Use](#use));
+> 0.3.0 still installs there and runs Mistral's checkpoint.
+>
+> 0.4.0 builds against Gufo 0.43.0 and 0.41.0 (extension API 0.3). The
+> model runs through `gufo serve llm`: chat with reasoning, images, tool
+> calls, structured output, drafting with the model's own multi-token
+> prediction module, and Gufo's prompt cache, from Mistral's checkpoint or
+> Unsloth's GGUF files. Not supported: decoding several sessions in one
+> pass. See [quality](docs/models/mistral-5-nano/QUALITY.md),
+> [benchmarks](docs/models/mistral-5-nano/BENCHMARKS.md) and the known
+> limits below.
 
 | | |
 | --- | --- |
 | Extension | `mistral5` |
 | Provider | `mistral5-nano` (`text_generation`, text and image input) |
-| Model ID | `mistral-5-nano` |
-| Weights | Mistral's checkpoint as published: `params.json`, `tekken.json`, `consolidated-*.safetensors` (MXFP4 routed experts, FP8-grid BF16 projections with block scales, BF16 matrices loaded as MXINT8 by default) |
-
-GGUF files are not supported yet: the llama.cpp conversion of this model is
-still changing. Support follows once its format is settled.
+| Model IDs | `mistral-5-nano` (Mistral's checkpoint), `mistral-5-nano-q4kxl` (Unsloth's GGUF files) |
+| Weights | Mistral's checkpoint as published: `params.json`, `tekken.json`, `consolidated-*.safetensors` (MXFP4 routed experts, BF16 projections with MXFP8 block scales, BF16 matrices loaded as MXINT8 by default); or llama.cpp's conversion as Unsloth publishes it, see [GGUF files](#gguf-files) |
 
 ## Use
 
 ```sh
-gufo extension install /path/to/mistral5   # a clone; by name once Gufo's registry lists it
+gufo extension install https://github.com/gufo-extensions/mistral5@v0.4.0
 gufo model install mistral-5-nano          # the tested checkpoint, 63.3 GB
 gufo serve llm --model mistral-5-nano --context 32768
 ```
 
 Gufo can also build the extension in: see [Build and test](#build-and-test).
+
+Gufo has its own support for this model since 0.44.0
+(gufo-org/gufo#2176): it reads Unsloth's GGUF files, images included
+(gufo-org/gufo#2242), but not Mistral's checkpoint. It claims the artifact
+key `gguf:nemochonk`,
+which this extension declares too, so Gufo 0.44.0 and later refuse to
+install 0.4.0 (`provider mistral5-nano shares an artifact key with provider
+nemochonk-nano of nemochonk_nano`). There, 0.3.0 (`…/mistral5@v0.3.0`) is
+the version that installs: it runs the checkpoint, with images, and leaves
+the GGUF files to the built-in support. Gufo 0.41.0 to 0.43.0 have no
+built-in support for the model.
 `gufo model install` fetches Mistral's checkpoint at the tested revision
 (`models.lock.json`); `--model` also takes a checkpoint directory. The server
 names the model `mistral-5-nano` (unless `--served-model-name` sets another
 name). The context defaults to 131,072 tokens. With four
-sessions of 32,768 tokens, the server holds about 57 GiB of GPU memory for
-the text model; the vision encoder adds 3.9 GiB (`--no-vision` leaves it
-out).
+sessions of 32,768 tokens, the server holds about 55.5 GiB of GPU memory
+for the text model when it starts; the vision encoder adds 3.9 GiB
+(`--no-vision` leaves it out).
 
-On Strix Halo, a release build decodes 30.9 tokens per second (27.4 behind
-131,072 cached tokens) and reads a 2,048-token prompt at 1,642 tokens per
-second (994 behind 131,072 cached tokens). Behind a conversation of 31,522
-cached tokens, a new message of 2,048 tokens gets its first token after
-1.5 s (0.49 s for 512 tokens), and the answer decodes at 30.3 tokens per
-second. Loading from cold files takes 36 seconds. With
-[multi-token prediction](#multi-token-prediction) (`--speculative mtp`),
-greedy chat decodes at 37 to 44 tokens per second. Several users share the
-decode rate: the runner decodes them in turn.
+On Strix Halo in the `performance` device profile, a release build decodes
+42.4 tokens per second from the checkpoint and 41.9 from the GGUF (39.2 and
+38.8 behind 131,072 cached tokens). It reads a 2,048-token prompt at 2,198
+and 2,208 tokens per second (1,694 and 1,701 behind 131,072 cached tokens).
+Behind a conversation of 31,522 cached tokens, a new message of 2,048 tokens
+is read in 1.0 s (0.36 s for 512 tokens), and the answer decodes at 41.4
+tokens per second. Loading from cold files takes 27 seconds (checkpoint) or
+18 (GGUF). With [multi-token prediction](#multi-token-prediction)
+(`--speculative mtp`), greedy chat decodes at 61 to 75 tokens per second.
+In the `balanced` profile prefill is 10 to 14 % slower and decoding at most
+0.5 %. Several users share the decode rate: the runner decodes them in turn.
+On the same GGUF, Gufo 0.44.0's built-in support (gufo-org/gufo#2176)
+decodes at 38.5 tokens per second (62 to 72 with drafts), prefills 4 to
+15 % faster, decodes several users in one pass (124 tokens per second for
+four) and reads images too; llama.cpp b13524 decodes it at 33.8 tokens per
+second and prefills at 583.
 Details are in
 [BENCHMARKS.md](docs/models/mistral-5-nano/BENCHMARKS.md); numerical checks
 against the reference and Gufo's functional suites are in
@@ -65,13 +86,43 @@ latent projections, the indexer's key projection and the output head
 (5.4 GiB). Decoding reads all of them for every token. By
 default the extension loads them as MXINT8 copies (2.8 GiB): 8-bit integers
 with a power-of-two scale per 32 weights, rounded to nearest. Decoding is
-then 35 % faster and the server holds 2.6 GiB less. Against the BF16
-weights, the most likely next token agrees at 98.9 % of the positions of
+then 59 % faster and the server holds 2.1 GiB less. Against the BF16
+weights, the most likely next token agrees at 99.0 % of the positions of
 four texts of 2,048 tokens, the mean KL divergence of the next-token
 distributions is 0.001, and the perplexity of the texts rises from 2.267 to
 2.270 (QUALITY.md, [MXINT8 weights](docs/models/mistral-5-nano/QUALITY.md#mxint8-weights)).
 `--bf16-weights` keeps the BF16 matrices as stored, with the reference's
 arithmetic.
+
+## GGUF files
+
+```sh
+gufo model install mistral-5-nano-q4kxl    # Unsloth's UD-Q4_K_XL, MTP and vision files, 60.3 GB
+gufo serve llm --model mistral-5-nano-q4kxl --context 32768
+```
+
+The extension also runs llama.cpp's conversion of the model, as Unsloth
+publishes it (`unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF`): the trunk
+(UD-Q4_K_XL: routed experts MXFP4 as in the checkpoint, the other matrices
+Q8_0), the MTP module (`mtp-*-Q8_0.gguf`) and the vision encoder
+(`mmproj-BF16.gguf`). `gufo model install mistral-5-nano-q4kxl` fetches the
+three at the tested revision. `--model` also takes the trunk's first file;
+the MTP and vision files are found beside it (or one directory up), or named
+with `--mmproj`. As with the checkpoint, the vision encoder loads unless
+`--no-vision`, and the MTP module with `--speculative mtp`.
+
+The loader maps the GGUF tensors to the checkpoint's
+([spec/gguf.md](docs/models/mistral-5-nano/spec/gguf.md)); the kernels read
+Q8_0 as stored; prefill passes multiply them with F16 operands, as Gufo's
+built-in support does. Against the checkpoint's BF16 weights, the most
+likely next token agrees at 98.5 % of the positions of the four texts
+(MXINT8 default: 99.0 %), the mean KL divergence is 0.0022 (0.0010), and the
+perplexity is 2.269 (2.270); llama.cpp b13524 gives the same figures with
+these files, and prefill passes are as close as decode passes (QUALITY.md,
+[GGUF files](docs/models/mistral-5-nano/QUALITY.md#gguf-files)).
+llama.cpp's converter quantizes the projections from their BF16 master
+weights and drops their MXFP8 rounding, which the checkpoint path applies, so
+the GGUF stays further from the model as trained than the checkpoint does.
 
 ## Images
 
@@ -121,18 +172,19 @@ are those of decoding without drafts, for greedy and sampled requests alike
 - The drafts read the same MXINT8 output head as the checks. With
   `--bf16-weights` they read an MXINT8 copy of it (0.8 GB per draft step
   instead of 1.6 GB); the checks use the BF16 head.
-- Speed on Strix Halo (release build, one session, HTTP): greedy chats of
-  256 tokens decode at 37.2 to 44.4 tokens per second instead of 31.5 to 31.9,
-  sampled ones (temperature 0.8) at 33.8 and 43.5, a short tool call at
-  48.2; with `--mtp-drafts 1`, 38.1 to 39.9
+- Speed on Strix Halo (release build, one session, HTTP, `performance`
+  profile, checkpoint): greedy chats of 256 tokens decode at 60.6 to 75.6
+  tokens per second instead of 43.2 to 43.6, sampled ones (temperature 0.8)
+  at 59.4 and 61.1 instead of 40.0, a short tool call at 80.1; the GGUF
+  reaches about the same
   ([BENCHMARKS.md](docs/models/mistral-5-nano/BENCHMARKS.md#multi-token-prediction)).
-  In greedy chat the model accepts about 60 % of the first drafts and 1.0
-  drafts per round in total; code is drafted best.
+  In greedy chat the model keeps about half of the drafts; code is drafted
+  best.
 - The first token waits for the first round's check: the time to the first
-  token grows by about 60 ms.
-- Memory: the module and its scratch take 1.8 GiB more (with
-  `--bf16-weights` also the head's MXINT8 copy, 2.6 GiB in all), and each
-  session about 0.1 GiB (at 32,768 tokens).
+  token grows by about 11 ms.
+- Memory: the module and its scratch take 2.0 GiB more (with
+  `--bf16-weights` also the head's MXINT8 copy, 0.8 GiB), and each session
+  about 0.1 GiB (at 32,768 tokens).
 
 Its checks against the reference and the acceptance per draft depth are in
 [QUALITY.md](docs/models/mistral-5-nano/QUALITY.md#multi-token-prediction).
@@ -162,28 +214,59 @@ mistral-common.
   MXFP8. The other matrices of the products (GDP projections, latent
   projections, the indexer's key projection, the head) become MXINT8, or
   stay BF16 with `--bf16-weights`. The routers and the embedding stay BF16.
-  MXFP8 and MXINT8 values widen exactly to BF16 in the kernels.
-- Matrix products: one family of WMMA kernels for every pass width. Up to 16
-  rows (and up to 8 tokens' routed experts), a decode kernel reads each
-  weight row once per pass. Above that, a prefill kernel works in blocks of
-  128 rows, with the routed experts' rows grouped by expert in chunks of
-  64. Both accumulate in segments of 256 columns, added in order in FP32.
-- Attention: the DSA indexer selects up to 2,048 keys per token. Attention
-  runs on the matrix cores per token and chunk of 128 keys over an FP8 K/V
-  cache; the chunks are combined in order.
+  MXFP8 and MXINT8 values widen exactly to BF16 in the kernels. GGUF files
+  keep their Q8_0 matrices as stored.
+- Decode and verification passes (up to 8 tokens): GEMVs on the vector
+  units read each weight row once per pass and sum in FP32. The down
+  projections after a squared ReLU (dense FFN, shared expert, routed
+  experts) skip the weights whose input is zero in every row of the pass.
+  Greedy requests (no penalties, grammar or log probabilities) screen the
+  MXINT8 or Q8_0 output head: a 4-bit copy with an error bound per row
+  rules out the rows that cannot hold the largest logit, and the others are
+  computed exactly, so the token is the whole head's.
+- Prefill passes (every pass of a prompt, however few its tokens):
+  matrix-core (WMMA) kernels on BF16 operands, in segments of 256 columns added in order in FP32 (gfx11's WMMA
+  truncates in long chains). The routed experts' rows are grouped by expert;
+  MXFP4 experts run with F16 weights that carry their block scales, bit for
+  bit as with BF16 weights. The GGUF's Q8_0 matrices run on F16 operands.
+  The output head of a pass's last token runs as in decode passes. Several
+  kernels follow the design of Gufo's native support
+  (THIRD_PARTY_NOTICES.md).
+- Indexer: it scores every earlier key, in decode passes in FP32 FMA
+  chains, in prefill passes on the matrix cores (FP16 operands, exact for
+  the FP8 codes). The top 2,048 come from two reads of the scores: a
+  histogram of their top bits, then the keys of the bin at the cut in LDS.
+  Ties go to the later position.
+- Attention over the selected keys, from an FP8 K/V cache, on the matrix
+  cores in chunks of 128 keys. Decode passes combine the chunks' partial
+  sums in order; prefill passes run one block per token with an online
+  softmax, in FP16.
 - GDP: the gated DeltaProduct recurrence in FP32, token by token, with its
   inputs and gated norm computed for the whole pass.
-- Passes: prompts run in passes of up to 2,048 tokens. A token's numbers do
-  not depend on the width of the pass that carries it. While other sessions
-  decode, Gufo splits a pass into up to four groups of blocks (one per 512
-  tokens) and lets them decode a token between two groups.
+- Passes: prompts run in passes of up to 2,048 tokens, which read the
+  routed experts' weights once for all of them; the model holds the buffers
+  of one such pass. Wider passes would read a long prompt faster (a
+  31,522-token prompt in 13.3 instead of 15.7 s with passes of 16,384), but
+  Gufo admits new requests only between passes, and the buffers would
+  take 2.4 GiB more. Decode and verification passes give the same bits as
+  one-token passes, and a prompt's numbers do not depend on how it is cut
+  into passes (Gufo ends its steps at cache boundaries, so a restored
+  conversation runs other passes than the first time); prompt and decode
+  passes agree to rounding, not bit for bit. While other sessions decode,
+  Gufo splits a pass into up to four groups of blocks (one per 512 tokens)
+  and lets them decode a token between two groups.
 - Prompt cache: each slot keeps the attention K/V rows, the indexer keys and
   the GDP states (with drafting also the MTP module's rows and the last
   token's hidden state), so Gufo can continue and restore conversations.
+  Gufo's checkpoints that fall inside a prefill pass are taken inside it,
+  up to six per pass, each equal to the state of a pass ending there.
 - Drafting: the MTP module's attention keeps its own K/V and indexer rows,
-  written by every pass of the model from its final hidden states. A
-  verification pass keeps the GDP states after each of its tokens, so
-  rejected drafts roll back without recomputation.
+  written by every pass of the model from its final hidden states. Drafts
+  come from a shortlist of the head (a sign copy ranks the vocabulary, the
+  head rescores the best 1,536 rows); where the context repeats, copies of
+  the earlier text replace the drafts. A verification pass keeps the GDP
+  states after each of its tokens, so rejected drafts roll back without
+  recomputation.
 
 ## Known limits
 
@@ -192,10 +275,14 @@ mistral-common.
   output at a few tokens get no text. Most of Gufo's functional suites that
   fail do so for this reason (QUALITY.md lists every result).
 - Several users share one decode rate: the runner decodes them one step each,
-  in turn, about 31 tokens per second in total (more with drafting, which
+  in turn, about 42 tokens per second in total (more with drafting, which
   each session does in its own turn).
-- Beside decoding sessions, a prompt's 2,048-token pass runs in up to four
-  groups of blocks, so the others wait up to about 0.7 s between tokens.
+- Beside decoding sessions, a prompt's pass runs in up to four groups of
+  blocks, so the others wait up to about 0.27 s between tokens (beside a
+  prompt of 14,000 tokens; 0.26 s beside 5,300).
+- A request that arrives while a prompt is in prefill starts after that
+  prompt's current pass, up to about 1.2 s later (Gufo admits requests
+  between passes).
 - Tool arguments are JSON. Gufo's grammar admits their members only in the
   schema's order, so an optional member the model writes out of that order
   is lost.
@@ -206,9 +293,11 @@ mistral-common.
   pixels can differ slightly from Pillow's decoder.
 - Drafting is opt-in (`--speculative mtp`) and pays off less for text the
   module predicts badly; see the acceptance in QUALITY.md. With drafting,
-  the first token comes about 60 ms later: it is sent with the first
+  the first token comes about 11 ms later: it is sent with the first
   round's checked drafts.
-- Not yet supported: GGUF files.
+- GGUF files: only Unsloth's UD-Q4_K_XL is tested; the K and IQ formats of
+  its smaller variants are not read. The conversion drops the projections'
+  MXFP8 rounding ([GGUF files](#gguf-files)).
 - The checkpoint is Mistral's preview release.
 
 ## Build and test
@@ -220,11 +309,17 @@ cmake --preset gpu-test -B build/mistral5 -DGUFO_EXTENSION_DIRS=/absolute/path/t
 cmake --build build/mistral5 --target gufo mistral5_config_test mistral5_probe_test \
   mistral5_tekken_test mistral5_chat_template_test mistral5_checkpoint_test \
   mistral5_tool_calls_test mistral5_forward_test mistral5_products_test \
-  mistral5_vision_test mistral5_vision_encoder_test
-GUFO_MISTRAL5_MODEL=/models/mistral-5-nano ctest --test-dir build/mistral5 -R '^mistral5\.'
+  mistral5_vision_test mistral5_vision_encoder_test mistral5_gguf_test
+GUFO_MISTRAL5_MODEL=/models/mistral-5-nano \
+GUFO_MISTRAL5_GGUF=/models/mistral-5-nano-q4kxl/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf \
+  ctest --test-dir build/mistral5 -R '^mistral5\.'
 ```
 
-All 15 tests pass. Tests labeled `external-model` skip (exit 77) without `GUFO_MISTRAL5_MODEL`.
+All 16 tests pass. Tests labeled `external-model` skip (exit 77) without
+`GUFO_MISTRAL5_MODEL`; `mistral5.gguf` also needs `GUFO_MISTRAL5_GGUF` (the
+trunk's first file, with the MTP and vision files beside it). It checks the
+GGUF files on the host against the checkpoint: config, tokenizer, probe, and
+the values of every bound tensor.
 The fixtures in `tests/fixtures/` are written by the scripts in
 `tools/reference/`: the tokenizer and chat fixtures with mistral-common
 2.0.0rc1 (and `opencv-python-headless` for images), the MXFP8 digests and
@@ -244,9 +339,12 @@ or files. `mistral5.forward` also checks the MTP module's drafts against
 bit for bit; `mistral5_mtp_bench MODEL [--drafts N] [--confidence C]`
 (built on request) measures drafting speed and acceptance.
 `mistral5.forward` runs with the BF16 matrices, `mistral5.forward_mxint8`
-with their MXINT8 copies; `mistral5_weights_probe MODEL --weights
-mxint8|bf16 (--save FILE | --compare FILE) TEXT...` (built on request)
-compares the two over texts.
+with their MXINT8 copies; `mistral5_weights_probe MODEL [--weights
+mxint8|bf16] (--save FILE | --compare FILE) [--prefill ROWS] TEXT...` (built
+on request) compares the two over texts, in verify passes or in prefill
+passes; with a GGUF trunk as MODEL it runs the GGUF.
+`tools/llama_parity/llama_kl` runs llama.cpp over the same texts and
+compares its logits with a saved run.
 
 ## Tokenizer and chat format
 
@@ -265,12 +363,33 @@ or its tool grammars differ from the reference (tool schema numbers,
 
 | Extension | Gufo | Extension API |
 | --- | --- | --- |
+| 0.4.0 | `b4ffa663` (0.43.0) | 0.3.111 |
 | 0.3.0 | `b4ffa663` (0.43.0) | 0.3.111 |
 | 0.2.0 | `b4ffa663` (0.43.0) | 0.3.111 |
 | 0.1.0 | `b4ffa663` (0.43.0) | 0.3.111 |
 
 ## Release history
 
+- 0.4.0 (2026-12-21): Unsloth's UD-Q4_K_XL GGUF files
+  (`mistral-5-nano-q4kxl`, with the MTP module and the vision encoder beside
+  them), under the key `gguf:nemochonk`, which Gufo's built-in support
+  (since 0.44.0) also declares. Decoding: GEMVs on the vector units for
+  passes of up to 8 tokens, skipping weights whose input is zero, and a
+  screened output head for greedy requests. Drafting: shortlist drafts from
+  a sign copy of the head and copies where the context repeats. Prefill:
+  Gufo's checkpoints taken inside a pass, the
+  routed experts' products and the dense FFN after the design of Gufo's
+  built-in support, FP16 prefill attention, the GDP recurrence of a
+  prefill pass spread over a wave per 8 state rows, the indexer's scores on
+  the matrix cores and its top-k from two reads of the scores. The mixers
+  and the FFN share their pass buffers (1.3 GiB less memory). Every pass of
+  a prompt runs the prefill arithmetic, however short, so a restored
+  conversation gives the same numbers as the first time. Prefill and decode
+  passes now agree to rounding instead of bit for bit. Prompts run in
+  passes of 2,048 instead of 16,384 tokens, so Gufo admits a new request
+  within about 1.2 s (2.4 GiB less memory; a 31,522-token prompt takes
+  15.7 instead of 13.3 s). The last release: Gufo 0.44.0 supports the model
+  itself.
 - 0.3.0 (2026-12-19): the checkpoint's BF16 matrices load as MXINT8 copies by
   default (`--bf16-weights` keeps them): decoding 35 % faster, 2.6 GiB
   less memory. The MTP drafts read the trunk's head. Faster prefill (2,048

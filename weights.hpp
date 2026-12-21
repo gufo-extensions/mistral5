@@ -15,20 +15,54 @@ namespace gufo::models::mistral5 {
 
 using StoredType = gufo::safetensors::Dtype;
 
-/// One stored tensor: its bytes stay valid while the source lives.
+/// GGML blocks a GGUF tensor may hold instead of plain elements (dtype kU8,
+/// `shape` in elements; spec gguf.md 4).
+enum class GgmlBlocks : std::uint8_t {
+  kNone,
+  /// 34 bytes per 32 elements: an F16 scale d, then 32 int8 codes q; element
+  /// j is q[j] * d.
+  kQ8_0,
+  /// 17 bytes per 32 elements: an E8M0 scale, then 16 bytes of E2M1 codes,
+  /// element j < 16 in the low nibble of byte j, element j + 16 in its high
+  /// nibble.
+  kMxfp4,
+};
+
+/// Rows a GGUF stores update-major (spec gguf.md 3.3): the model's row
+/// (h, u, i) sits at stored row (u, h, i). `heads` 0: rows in order.
+struct UpdateOrder {
+  std::uint32_t heads{0};
+  std::uint32_t updates{0};
+  std::uint32_t per_update{0};  ///< rows per head and update
+
+  [[nodiscard]] bool identity() const noexcept { return heads == 0; }
+  /// The stored row of the model's row `row`.
+  [[nodiscard]] std::uint64_t StoredRow(std::uint64_t row) const noexcept {
+    if (heads == 0)
+      return row;
+    const std::uint64_t i = row % per_update;
+    const std::uint64_t u = row / per_update % updates;
+    const std::uint64_t h = row / per_update / updates;
+    return (u * heads + h) * per_update + i;
+  }
+};
+
+/// One stored tensor: its bytes stay valid while the source lives. A matrix
+/// has shape [rows, columns] (the GGUF's dimensions reversed).
 struct TensorRef {
   std::string name;
   StoredType dtype{StoredType::kU8};
   std::vector<std::uint64_t> shape;
   const std::byte* data{nullptr};
   std::size_t bytes{0};
+  GgmlBlocks blocks{GgmlBlocks::kNone};
+  UpdateOrder order{};
 
   [[nodiscard]] std::uint64_t Elements() const;
 };
 
-/// Where the weights come from, by checkpoint name (`layers.5.attention.wq.
-/// weight`). The runtime binds names through this interface only, so a GGUF
-/// source can stand beside the safetensors checkpoint later.
+/// Where the weights come from, by name: the consolidated checkpoint's
+/// (`layers.5.attention.wq.weight`) or a GGUF's (`blk.3.attn_q.weight`).
 class WeightSource {
 public:
   virtual ~WeightSource() = default;

@@ -2,11 +2,13 @@
 //
 //   mistral5_forward_probe MODEL_DIR REFERENCE.safetensors [--steps N]
 //                          [--dump TRACE.safetensors] [--image FILE ...]
-//                          [--weights mxint8|bf16]
+//                          [--weights mxint8|bf16] [--prompt prefill|decode]
 //
 // REFERENCE is a `forward.py --save` file: the prompt and greedy ids, the
 // logits of every pass and the wide-residual streams after every block at
-// the last prompt token. The probe appends the prompt, compares the streams
+// the last prompt token. The probe prefills the prompt (in the prefill
+// arithmetic, as the runner does; `--prompt decode` appends it instead, in
+// passes of up to 8 tokens through the decode kernels), compares the streams
 // block by block and the logits, then feeds the reference's generated ids
 // one at a time and compares each pass's logits. Exit status 0 when every
 // pass picks the reference's greedy token. `--dump` writes the prompt's
@@ -150,6 +152,7 @@ int main(int argc, char** argv) {
   std::string dump;
   std::vector<std::string> images;
   bool bf16_weights = false;
+  bool decode_prompt = false;
   for (int i = 3; i + 1 < argc; i += 2) {
     const std::string flag = argv[i];
     if (flag == "--steps") {
@@ -162,6 +165,12 @@ int main(int argc, char** argv) {
       bf16_weights = std::string(argv[i + 1]) == "bf16";
       if (!bf16_weights && std::string(argv[i + 1]) != "mxint8") {
         std::cerr << "--weights takes mxint8 or bf16\n";
+        return 2;
+      }
+    } else if (flag == "--prompt") {
+      decode_prompt = std::string(argv[i + 1]) == "decode";
+      if (!decode_prompt && std::string(argv[i + 1]) != "prefill") {
+        std::cerr << "--prompt takes prefill or decode\n";
         return 2;
       }
     } else {
@@ -336,20 +345,28 @@ int main(int argc, char** argv) {
     }
   }
 
-  // Without --dump only the last prompt token is traced; it then runs in a
-  // pass of its own, which must not change its result.
+  // The prompt in the prefill arithmetic, as the runner prefills it
+  // (Session::Prefill), or with --prompt decode appended (Session::Append:
+  // passes of up to 8 tokens run the decode kernels). Without --dump only
+  // the last prompt token is traced; it then runs in a pass of its own, which
+  // does not change a prefilled prompt's result. With --dump the traced
+  // passes hold up to 8 tokens.
   std::vector<float> logits(vocab);
   const std::size_t traced = dump.empty() ? 1 : prompt.size();
   const std::span<const std::int32_t> head(prompt.data(),
                                            prompt.size() - traced);
+  const auto run_prompt = [&](std::span<const std::int32_t> tokens,
+                              std::span<float> out) {
+    return decode_prompt ? session->Append(tokens, out, inputs, &error)
+                         : session->Prefill(tokens, out, inputs, &error);
+  };
   auto t1 = std::chrono::steady_clock::now();
-  if (!session->Append(head, {}, inputs, &error)) {
+  if (!run_prompt(head, {})) {
     std::cerr << "prompt failed: " << error << "\n";
     return 1;
   }
   session->SetTrace(true);
-  if (!session->Append(std::span(prompt).subspan(head.size()), logits, inputs,
-                       &error)) {
+  if (!run_prompt(std::span(prompt).subspan(head.size()), logits)) {
     std::cerr << "prompt failed: " << error << "\n";
     return 1;
   }
